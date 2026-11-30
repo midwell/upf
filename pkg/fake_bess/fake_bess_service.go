@@ -439,7 +439,8 @@ func (w *wildcardModule) HandleRequest(cmd string, arg *anypb.Any) (err error) {
 			}
 		}
 		if idx == -1 {
-			return status.Errorf(codes.NotFound, msgEntryNotFound, wc)
+			// WildcardMatch answers a rule it does not hold with ENOENT in the response.
+			return &moduleRefusal{code: int32(syscall.ENOENT), msg: "failed to delete a rule"}
 		} else {
 			log.Debugf(msgDeletedEntry, w.entries[idx])
 			w.entries = append(w.entries[:idx], w.entries[idx+1:]...)
@@ -532,7 +533,8 @@ func (e *exactMatchModule) HandleRequest(cmd string, arg *anypb.Any) (err error)
 			}
 		}
 		if idx == -1 {
-			return status.Errorf(codes.NotFound, msgEntryNotFound, em)
+			// ExactMatch answers a rule it does not hold with ENOENT in the response.
+			return &moduleRefusal{code: int32(syscall.ENOENT), msg: "rule doesn't exist"}
 		} else {
 			log.Debugf(msgDeletedEntry, e.entries[idx])
 			e.entries = append(e.entries[:idx], e.entries[idx+1:]...)
@@ -636,7 +638,10 @@ func (q *qosModule) HandleRequest(cmd string, arg *anypb.Any) (err error) {
 			}
 		}
 		if idx == -1 {
-			return status.Errorf(codes.NotFound, msgEntryNotFound, qc)
+			// Qos::CommandDelete discards its table's answer and succeeds.
+			log.Debugf(msgEntryNotFound, qc)
+
+			return nil
 		} else {
 			log.Debugf(msgDeletedEntry, q.entries[idx])
 			q.entries = append(q.entries[:idx], q.entries[idx+1:]...)
@@ -719,7 +724,11 @@ func (q *gtpuPathMonitoringModule) HandleRequest(cmd string, arg *anypb.Any) (er
 			}
 		}
 		if idx == -1 {
-			return status.Errorf(codes.NotFound, msgEntryNotFound, qc)
+			// GtpuPathMonitoring::CommandDelete logs an address it does not know and
+			// succeeds.
+			log.Debugf(msgEntryNotFound, qc)
+
+			return nil
 		} else {
 			log.Debugf(msgDeletedEntry, q.entries[idx])
 			q.entries = append(q.entries[:idx], q.entries[idx+1:]...)

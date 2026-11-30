@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/omec-project/upf-epc/pfcpiface/bess_pb"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
@@ -188,5 +189,49 @@ func TestAFarWithTheWrongValueCountIsRefused(t *testing.T) {
 	b.DeclareFarLookupValues(6)
 	if resp, err := add(farAddArg(1)); err != nil || resp.GetError().GetCode() != int32(syscall.EINVAL) {
 		t.Errorf("a seven-value FAR against a six-value farLookup was answered %v %v, want EINVAL", resp.GetError(), err)
+	}
+}
+
+// TestADeleteOfARuleNotHeldIsAnsweredAsBESSAnswersIt: deleting a rule the module does not
+// hold is not a failed RPC in BESS. ExactMatch and WildcardMatch answer it with ENOENT in
+// a successful response, which the agent's delete path takes as the state it asked for;
+// Qos discards its table's answer and succeeds, and GtpuPathMonitoring logs the unknown
+// address and succeeds. The fake answered all four with a gRPC NotFound, which the agent
+// reads as a delete that did not complete.
+func TestADeleteOfARuleNotHeldIsAnsweredAsBESSAnswersIt(t *testing.T) {
+	b := NewFakeBESS()
+
+	for _, tc := range []struct {
+		module    string
+		arg       proto.Message
+		wantErrno int32
+	}{
+		{farLookupModuleName, &bess_pb.ExactMatchCommandDeleteArg{
+			Fields: []*bess_pb.FieldData{intField(1), intField(0xC0FFEE)},
+		}, int32(syscall.ENOENT)},
+		{pdrLookupModuleName, &bess_pb.WildcardMatchCommandDeleteArg{
+			Values: []*bess_pb.FieldData{intField(1)}, Masks: []*bess_pb.FieldData{intField(1)},
+		}, int32(syscall.ENOENT)},
+		{sessionQerModuleName, &bess_pb.QosCommandDeleteArg{
+			Fields: []*bess_pb.FieldData{intField(1)},
+		}, 0},
+		{gtpuPathMonitoringModuleName, &bess_pb.GtpuPathMonitoringCommandAddDeleteArg{GnbIp: 0x0a000001}, 0},
+	} {
+		t.Run(tc.module, func(t *testing.T) {
+			arg, err := anypb.New(tc.arg)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			resp, err := b.service.ModuleCommand(context.Background(), &bess_pb.CommandRequest{
+				Name: tc.module, Cmd: deleteCmd, Arg: arg,
+			})
+			if err != nil {
+				t.Fatalf("a delete of a rule not held came back as a failed RPC: %v", err)
+			}
+			if got := resp.GetError().GetCode(); got != tc.wantErrno {
+				t.Errorf("answered with errno %d, want %d", got, tc.wantErrno)
+			}
+		})
 	}
 }
