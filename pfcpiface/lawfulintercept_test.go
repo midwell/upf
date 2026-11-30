@@ -181,7 +181,7 @@ func TestShipperPDU(t *testing.T) {
 
 	// Uplink (action 6): decapsulated inner IP → IPv4 + FromTarget.
 	ids := x2x3.NewIdentity(testNEID, upfInterceptionPoint)
-	ul := shipperPDU(tag(farForwardUAndDuplicate), task, ids)
+	ul := mustShipperPDU(t, tag(farForwardUAndDuplicate), task, ids)
 	if ul.Type != x2x3.PDUTypeX3 {
 		t.Errorf("PDU type = %d, want X3", ul.Type)
 	}
@@ -206,16 +206,25 @@ func TestShipperPDU(t *testing.T) {
 	}
 
 	// Downlink (action 5): teed post-encap → GTP-U + ToTarget (must NOT be labeled inner IP).
-	dl := shipperPDU(tag(farForwardDAndDuplicate), task, ids)
+	gtpu := gtpuMessage(inner)
+	encapTag := func(action byte) []byte {
+		return append(append(append([]byte{}, fseid...), action), outerIPv4UDP(gtpu, nil)...)
+	}
+	dl := mustShipperPDU(t, encapTag(farForwardDAndDuplicate), task, ids)
 	if dl.PayloadFormat != x2x3.PayloadFormatGTPU || dl.Direction != x2x3.DirectionToTarget {
 		t.Errorf("downlink: format=%d direction=%d, want GTPU/ToTarget", dl.PayloadFormat, dl.Direction)
 	}
 
 	// Uplink toward another UPF (action 7): teed after the N9 encapsulation, so the
 	// copy is a GTP-U packet from the target -> GTP-U + FromTarget.
-	n9 := shipperPDU(tag(farForwardUEncapAndDuplicate), task, ids)
+	n9 := mustShipperPDU(t, encapTag(farForwardUEncapAndDuplicate), task, ids)
 	if n9.PayloadFormat != x2x3.PayloadFormatGTPU || n9.Direction != x2x3.DirectionFromTarget {
 		t.Errorf("N9 uplink: format=%d direction=%d, want GTPU/FromTarget", n9.PayloadFormat, n9.Direction)
+	}
+	for name, pdu := range map[string]*x2x3.PDU{"downlink": dl, "N9 uplink": n9} {
+		if !bytes.Equal(pdu.Payload, gtpu) {
+			t.Errorf("%s: payload = % x, want the GTP-U message % x", name, pdu.Payload, gtpu)
+		}
 	}
 
 	// All must be well-formed X3 PDUs on the wire.
@@ -257,11 +266,38 @@ func TestShipperPDUStripsLinkLayer(t *testing.T) {
 			wantBody:   ip,
 		},
 		{
-			name:       "ethernet framed downlink is stripped and labelled GTP-U",
+			// TS 103 221-2 clause 5.4.13: the GTP message "without any IP/UDP
+			// encapsulation". The frame carries Ethernet, outer IPv4, UDP, GTP-U.
+			name:       "ethernet framed downlink is the GTP-U message, without the outer IP and UDP",
 			action:     farForwardDAndDuplicate,
-			payload:    append(ethHeader(0x08, 0x00), ip...),
+			payload:    append(ethHeader(0x08, 0x00), outerIPv4UDP(gtpuMessage(ip), nil)...),
 			wantFormat: x2x3.PayloadFormatGTPU,
-			wantBody:   ip,
+			wantBody:   gtpuMessage(ip),
+		},
+		{
+			name:       "an outer IPv4 header with options is skipped whole",
+			action:     farForwardDAndDuplicate,
+			payload:    append(ethHeader(0x08, 0x00), outerIPv4UDP(gtpuMessage(ip), []byte{1, 1, 1, 0})...),
+			wantFormat: x2x3.PayloadFormatGTPU,
+			wantBody:   gtpuMessage(ip),
+		},
+		{
+			// What the pipeline's GtpuEncap writes toward a gNB: E set, so the
+			// sequence/N-PDU/next-extension word follows, then a PDU Session Container
+			// (type 0x85, one 4-octet unit: PDU type downlink, the QFI, no next
+			// extension), all counted in the GTP-U length. The whole message is carried.
+			name:       "a downlink message with a PDU Session Container is carried whole",
+			action:     farForwardDAndDuplicate,
+			payload:    append(ethHeader(0x08, 0x00), outerIPv4UDP(downlinkGTPUWithPSC(ip, 9), nil)...),
+			wantFormat: x2x3.PayloadFormatGTPU,
+			wantBody:   downlinkGTPUWithPSC(ip, 9),
+		},
+		{
+			name:       "link-layer padding past the GTP-U message is not carried",
+			action:     farForwardUEncapAndDuplicate,
+			payload:    append(append(ethHeader(0x08, 0x00), outerIPv4UDP(gtpuMessage(ip), nil)...), 0, 0, 0, 0),
+			wantFormat: x2x3.PayloadFormatGTPU,
+			wantBody:   gtpuMessage(ip),
 		},
 		{
 			name:       "vlan tagged frame is stripped",
@@ -288,7 +324,7 @@ func TestShipperPDUStripsLinkLayer(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			pdu := shipperPDU(tag(tt.action, tt.payload), types.InterceptTask{
+			pdu := mustShipperPDU(t, tag(tt.action, tt.payload), types.InterceptTask{
 				ProductID:     testXIDSEIDShaped,
 				CorrelationID: 1,
 			}, x2x3.NewIdentity(testNEID, upfInterceptionPoint))
@@ -303,6 +339,133 @@ func TestShipperPDUStripsLinkLayer(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAnEncapsulatedCopyThatIsNotGTPUIsNotFramed: a copy teed after encapsulation that
+// does not unwrap to a GTP-U message cannot be labelled format 12, and labelled anything
+// else it would read as the target's own packet, so no PDU is framed for it.
+func TestAnEncapsulatedCopyThatIsNotGTPUIsNotFramed(t *testing.T) {
+	ip := []byte{0x45, 0x00, 0x00, 0x14, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2}
+	good := outerIPv4UDP(gtpuMessage(ip), nil)
+	with := func(edit func(p []byte)) []byte {
+		p := append([]byte(nil), good...)
+		edit(p)
+
+		return p
+	}
+	ipv6 := append([]byte{0x60, 0, 0, 0, 0, 0, 17, 64}, make([]byte, 32)...)
+
+	for name, outer := range map[string][]byte{
+		"not UDP":                 with(func(p []byte) { p[9] = 6 }),
+		"not the GTP-U port":      with(func(p []byte) { p[22], p[23] = 0x08, 0x67 }),
+		"GTP version 2":           with(func(p []byte) { p[28] = 0x50 }), // bit 0x10 set, as GTPv1 PT
+		"GTP' (protocol type 0)":  with(func(p []byte) { p[28] = 0x20 }),
+		"GTP length past the end": with(func(p []byte) { p[31]++ }),
+		"more fragments":          with(func(p []byte) { p[6] = 0x20 }),
+		"a later fragment":        with(func(p []byte) { p[7] = 1 }),
+		"truncated GTP header":    good[:20+8+4],
+		"an IPv6 outer header":    append(ipv6, good[20:]...),
+		// An ARP frame: not IP, so not something an encapsulated copy can be.
+		"not IP": append([]byte{0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0x08, 0x06}, make([]byte, 28)...),
+	} {
+		t.Run(name, func(t *testing.T) {
+			tagged := append(append([]byte{1, 2, 3, 4, 5, 6, 7, 8}, farForwardDAndDuplicate), outer...)
+			pdu, ok := shipperPDU(tagged, types.InterceptTask{ProductID: testXIDSEIDShaped, CorrelationID: 1},
+				x2x3.NewIdentity(testNEID, upfInterceptionPoint))
+			if ok || pdu != nil {
+				t.Errorf("framed % x as %+v, want no PDU", outer, pdu)
+			}
+		})
+	}
+}
+
+// TestAnEncapsulatedCopyThatIsNotGTPUIsReportedNotDelivered: the copy shipperPDU refuses
+// is lost content, so it reaches the ADMF as such, and nothing goes to the mediation
+// function.
+func TestAnEncapsulatedCopyThatIsNotGTPUIsReportedNotDelivered(t *testing.T) {
+	const (
+		dest = "10.0.60.122:42069"
+		seid = 100
+	)
+	rec := &recordingReporter{}
+	a := &capturingSender{}
+	s := &liShipper{
+		tasks:    store.New(),
+		senders:  map[string]x2x3.Sender{dest: a},
+		ids:      x2x3.NewIdentity(testNEID, upfInterceptionPoint),
+		reporter: rec,
+	}
+	s.tasks.Activate(multiDestinationTrigger(seid, dest))
+
+	// A downlink copy is teed after encapsulation; this one is a bare TCP packet.
+	s.ship(taggedCopy(seid, farForwardDAndDuplicate, uplinkCopy(443)))
+
+	if n := len(a.delivered()); n != 0 {
+		t.Errorf("delivered %d copies, want none", n)
+	}
+	if got := rec.reported(); len(got) != 1 || got[0] != x1.NEIssueX3FramingLost {
+		t.Errorf("reported %v, want one %s", got, x1.NEIssueX3FramingLost)
+	}
+
+	// Nor is a copy that is not IP at all, which was once framed as Ethernet.
+	arp := append([]byte{0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0x08, 0x06}, make([]byte, 28)...)
+	s.ship(taggedCopy(seid, farForwardDAndDuplicate, arp))
+	if n := len(a.delivered()); n != 0 {
+		t.Errorf("delivered %d copies of an ARP frame, want none", n)
+	}
+	if got := rec.reported(); len(got) != 2 || got[1] != x1.NEIssueX3FramingLost {
+		t.Errorf("reported %v, want a second %s", got, x1.NEIssueX3FramingLost)
+	}
+
+	// And the same copy, encapsulated as the pipeline does, is delivered.
+	s.ship(taggedCopy(seid, farForwardDAndDuplicate, downlinkCopy(443)))
+	if n := len(a.delivered()); n != 1 {
+		t.Errorf("delivered %d encapsulated copies, want 1", n)
+	}
+}
+
+// mustShipperPDU is shipperPDU for a copy the test expects to be framed.
+func mustShipperPDU(t *testing.T, tagged []byte, task types.InterceptTask, ids *x2x3.Identity) *x2x3.PDU {
+	t.Helper()
+
+	pdu, ok := shipperPDU(tagged, task, ids)
+	if !ok {
+		t.Fatalf("shipperPDU refused % x", tagged)
+	}
+
+	return pdu
+}
+
+// gtpuMessage wraps a packet in a G-PDU: GTPv1, protocol type GTP, no optional fields.
+func gtpuMessage(inner []byte) []byte {
+	g := []byte{0x30, 0xff, 0, 0, 0, 0, 0, 1}
+	binary.BigEndian.PutUint16(g[2:4], uint16(len(inner)))
+
+	return append(g, inner...)
+}
+
+// downlinkGTPUWithPSC wraps a packet as the pipeline's GtpuEncap does toward the RAN:
+// flags 0x34 (version 1, protocol type GTP, E), the TEID, a zero sequence number and
+// N-PDU number with next-extension type 0x85, and a one-unit PDU Session Container
+// carrying PDU type 0 (downlink) and the QFI.
+func downlinkGTPUWithPSC(inner []byte, qfi byte) []byte {
+	g := []byte{0x34, 0xff, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x85, 0x01, 0x00, qfi, 0x00}
+	binary.BigEndian.PutUint16(g[2:4], uint16(8+len(inner)))
+
+	return append(g, inner...)
+}
+
+// outerIPv4UDP wraps a GTP-U message in the outer IPv4 and UDP headers the pipeline's
+// encapsulation writes, with any IPv4 options given.
+func outerIPv4UDP(gtpu, options []byte) []byte {
+	hdrLen := 20 + len(options)
+	ip := []byte{byte(0x40 | hdrLen/4), 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0, 192, 168, 0, 1, 192, 168, 0, 2}
+	ip = append(ip, options...)
+	binary.BigEndian.PutUint16(ip[2:4], uint16(hdrLen+8+len(gtpu)))
+	udp := []byte{0x08, 0x68, 0x08, 0x68, 0, 0, 0, 0}
+	binary.BigEndian.PutUint16(udp[4:6], uint16(8+len(gtpu)))
+
+	return append(append(ip, udp...), gtpu...)
 }
 
 // fakeNEIssueReporter records the LI-plane faults reported to the ADMF.
@@ -874,7 +1037,7 @@ func TestShipperPDUCarriesTheRequiredAttributes(t *testing.T) {
 	tagged := append(append([]byte{1, 2, 3, 4, 5, 6, 7, 8}, farForwardUAndDuplicate), inner...)
 
 	before := time.Now()
-	pdu := shipperPDU(tagged, task, x2x3.NewIdentity(testNEID, upfInterceptionPoint))
+	pdu := mustShipperPDU(t, tagged, task, x2x3.NewIdentity(testNEID, upfInterceptionPoint))
 	after := time.Now()
 
 	attrs := x3AttrsOf(pdu)
@@ -935,7 +1098,7 @@ func TestShipperPDUNumbersEachContextIndependently(t *testing.T) {
 	sessionB := types.InterceptTask{ProductID: testXIDSEIDShaped, CorrelationID: 2}
 
 	seqOf := func(task types.InterceptTask) uint32 {
-		return binary.BigEndian.Uint32(x3AttrsOf(shipperPDU(tagged, task, ids))[x2x3.AttrSequenceNumber])
+		return binary.BigEndian.Uint32(x3AttrsOf(mustShipperPDU(t, tagged, task, ids))[x2x3.AttrSequenceNumber])
 	}
 
 	for want := range uint32(3) {
@@ -971,7 +1134,7 @@ func TestShipperPDUNumbersUnderConcurrentFraming(t *testing.T) {
 			defer wg.Done()
 			for range perWorker {
 				tagged := append(append([]byte{1, 2, 3, 4, 5, 6, 7, 8}, farForwardUAndDuplicate), inner...)
-				n := binary.BigEndian.Uint32(x3AttrsOf(shipperPDU(tagged, task, ids))[x2x3.AttrSequenceNumber])
+				n := binary.BigEndian.Uint32(x3AttrsOf(mustShipperPDU(t, tagged, task, ids))[x2x3.AttrSequenceNumber])
 				mu.Lock()
 				seen[n]++
 				mu.Unlock()

@@ -700,7 +700,12 @@ func (s *liShipper) ship(tagged []byte) {
 	// Sharing the value is safe under AsyncSender.Send's contract: the caller must
 	// not mutate a PDU after Send, and nothing here does. Each client marshals it
 	// into its own write.
-	pdu := shipperPDU(tagged, task, s.ids)
+	pdu, ok := shipperPDU(tagged, task, s.ids)
+	if !ok {
+		s.report(x1.NEIssueX3FramingLost, "content copy is not the packet the datapath tees")
+
+		return
+	}
 
 	for _, dest := range dests {
 		sender, err := s.senderFor(dest)
@@ -969,7 +974,9 @@ func (s *liShipper) establish() {
 // the target, or a GTP-U packet toward another UPF where the FAR creates an outer
 // header — which sets both the X3 payload format and the direction. Getting this
 // wrong would ship an encapsulated copy mislabeled as the target's own IP packet.
-func shipperPDU(tagged []byte, task types.InterceptTask, ids *x2x3.Identity) *x2x3.PDU {
+// It reports false, and frames nothing, for an encapsulated copy that is not a
+// GTP-U packet.
+func shipperPDU(tagged []byte, task types.InterceptTask, ids *x2x3.Identity) (*x2x3.PDU, bool) {
 	action := tagged[fseidTagLen]
 	inner := tagged[liTagLen:]
 	pdu := &x2x3.PDU{Type: x2x3.PDUTypeX3}
@@ -990,21 +997,79 @@ func shipperPDU(tagged []byte, task types.InterceptTask, ids *x2x3.Identity) *x2
 	// The timestamp is the time the xCC is generated, which the table asks for and
 	// which is here — so the datapath carries no per-packet timestamp to this point and
 	// the BESS tag layout does not grow.
-	pdu.Attributes = ids.Attributes(pdu.XID, pdu.CorrelationID, time.Now(), nil, nil)
-
 	l3, format := networkLayerOf(inner)
+
+	// The downlink copy, and the uplink copy of a FAR toward another UPF, are teed
+	// after GTP-U encapsulation, so their network layer is the outer packet carrying
+	// the tunnel. Payload format 12 is the GTP message itself, "without any IP/UDP
+	// encapsulation" (TS 103 221-2 clause 5.4.13), so the outer IP and UDP headers come
+	// off. A copy that is not an IPv4/UDP/GTP-U packet is not framed: labelled 12 it
+	// would be malformed, and labelled anything else it would claim to be the target's
+	// own packet. The pipeline encapsulates every such copy itself, so this means the
+	// pipeline and this element disagree, and the caller reports it.
+	if isEncapsulatedCopy(action) {
+		if format == x2x3.PayloadFormatEthernet {
+			return nil, false // not IP at all, let alone GTP-U
+		}
+		msg, ok := gtpuMessageOf(l3)
+		if !ok {
+			return nil, false
+		}
+		l3, format = msg, x2x3.PayloadFormatGTPU
+	}
+
+	// Taken only for a copy that is framed, so a copy refused above leaves no gap in
+	// the context's sequence numbers that a mediation function would read as loss.
+	pdu.Attributes = ids.Attributes(pdu.XID, pdu.CorrelationID, time.Now(), nil, nil)
 	pdu.Payload = append([]byte(nil), l3...)
 	pdu.Direction = directionOf(action)
 	pdu.PayloadFormat = format
 
-	// The downlink copy, and the uplink copy of a FAR toward another UPF, are teed
-	// after GTP-U encapsulation, so their network layer is the outer packet carrying
-	// the tunnel.
-	if isEncapsulatedCopy(action) && format != x2x3.PayloadFormatEthernet {
-		pdu.PayloadFormat = x2x3.PayloadFormatGTPU
+	return pdu, true
+}
+
+// gtpuMessageOf returns the GTP-U message an encapsulated copy carries: the bytes from
+// the GTP-U header to the end of the message its length field gives, without the outer
+// IP and UDP headers. The outer header is IPv4, since the pipeline's GTP-U encapsulation
+// writes no other, and the copy is teed before the egress fragments it; a fragment, an
+// IPv6 outer header, a datagram not addressed to the GTP-U port, a header that is not
+// GTPv1 with the protocol-type bit set, or a length running past the bytes present
+// reports false.
+func gtpuMessageOf(l3 []byte) ([]byte, bool) {
+	const (
+		udpHeaderLen  = 8
+		gtpuMinHeader = 8
+		gtpuVersion1  = 1
+		flagPT        = 0x10
+		flagsOffset   = 6
+		moreFragments = 0x2000
+	)
+
+	proto, udp, ok := transportOf(l3)
+	if !ok || proto != protoUDP {
+		return nil, false
+	}
+	// transportOf refuses a fragment other than the first; the first carries the
+	// GTP-U header but not the whole message.
+	if binary.BigEndian.Uint16(l3[flagsOffset:flagsOffset+2])&moreFragments != 0 {
+		return nil, false
+	}
+	if len(udp) < udpHeaderLen || binary.BigEndian.Uint16(udp[2:4]) != tunnelGTPUPort {
+		return nil, false
 	}
 
-	return pdu
+	g := udp[udpHeaderLen:]
+	if len(g) < gtpuMinHeader || g[0]>>5 != gtpuVersion1 || g[0]&flagPT == 0 {
+		return nil, false
+	}
+	// The length counts the octets after the mandatory eight-octet header. Bytes past
+	// it (link-layer padding) are not part of the message.
+	end := gtpuMinHeader + int(binary.BigEndian.Uint16(g[2:4]))
+	if end > len(g) {
+		return nil, false
+	}
+
+	return g[:end], true
 }
 
 // networkLayerOf returns the packet to carry on X3 and its payload format. The
