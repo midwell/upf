@@ -1339,8 +1339,9 @@ func TestARedialToATakenSlotBacksOffAndStaysDown(t *testing.T) {
 	}
 	defer ln.Close()
 
-	// Every connection is closed as soon as it is accepted, until hold is set; then
-	// the next one is kept.
+	// Every connection is closed 50 ms after it is accepted, until hold is set; then the
+	// next one is kept. bessd closes at once; the 50 ms, well inside the probation, give
+	// the sampling below a window in which an egress counted up on the dial would show.
 	var accepted, hold atomic.Int64
 	kept := make(chan net.Conn, 1)
 	go func() {
@@ -1355,6 +1356,7 @@ func TestARedialToATakenSlotBacksOffAndStaysDown(t *testing.T) {
 
 				return
 			}
+			time.Sleep(50 * time.Millisecond)
 			_ = c.Close()
 		}
 	}()

@@ -952,7 +952,6 @@ func (s *liShipper) reconnect() {
 // endProbation counts the connection: it lasted, or delivered a copy.
 func (s *liShipper) endProbation() {
 	s.probation = false
-	s.redialDelay = 0
 	if err := s.sock.SetReadDeadline(time.Time{}); err != nil {
 		// The socket is already closed: the next read fails and redials, and the egress
 		// stays down meanwhile.
