@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Forsway Scandinavia AB
 # SPDX-License-Identifier: Apache-2.0
 
@@ -38,7 +37,9 @@ def egress_queue_packets(env=os.environ):
         _warn(name, raw, "is not a whole number", QUEUE_MAX)
         return QUEUE_MAX
     if size < QUEUE_MIN or size > QUEUE_MAX or size & (size - 1):
-        _warn(name, raw, f"is not a power of two in [{QUEUE_MIN}, {QUEUE_MAX}]", QUEUE_MAX)
+        _warn(
+            name, raw, f"is not a power of two in [{QUEUE_MIN}, {QUEUE_MAX}]", QUEUE_MAX
+        )
         return QUEUE_MAX
     return size
 

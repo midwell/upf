@@ -953,7 +953,11 @@ func (s *liShipper) reconnect() {
 func (s *liShipper) endProbation() {
 	s.probation = false
 	s.redialDelay = 0
-	_ = s.sock.SetReadDeadline(time.Time{})
+	if err := s.sock.SetReadDeadline(time.Time{}); err != nil {
+		// The socket is already closed: the next read fails and redials, and the egress
+		// stays down meanwhile.
+		return
+	}
 	s.egressDown.Store(false)
 }
 
@@ -985,8 +989,14 @@ func (s *liShipper) establish() {
 			}
 			// The connection before this one did not last, so this one is not counted
 			// up until it has lasted egressProbation or delivered a copy (shipLoop).
+			if err := sock.SetReadDeadline(s.connectedAt.Add(egressProbation)); err != nil {
+				// No deadline, so lasting could not end the probation: count the
+				// connection now, as before there was one.
+				s.egressDown.Store(false)
+
+				return
+			}
 			s.probation = true
-			_ = sock.SetReadDeadline(s.connectedAt.Add(egressProbation))
 
 			return
 		}

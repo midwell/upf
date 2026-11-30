@@ -1392,7 +1392,9 @@ func TestARedialToATakenSlotBacksOffAndStaysDown(t *testing.T) {
 		"a connection the datapath kept never counted the egress up")
 
 	// And the shipper kept it: a probation that ends by lasting is not a failed read.
-	_ = c.SetReadDeadline(time.Now().Add(2 * egressProbation))
+	if err := c.SetReadDeadline(time.Now().Add(2 * egressProbation)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := c.Read(make([]byte, 16)); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Errorf("the shipper dropped a connection that lasted its probation: %v", err)
 	}

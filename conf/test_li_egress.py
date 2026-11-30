@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Forsway Scandinavia AB
 # SPDX-License-Identifier: Apache-2.0
 
@@ -21,7 +20,10 @@ class TestEgressQueuePackets(unittest.TestCase):
 
     def test_a_power_of_two_in_range_is_taken(self):
         for size in (4, 1024, 16384):
-            self.assertEqual(quietly(egress_queue_packets, {"LI_EGRESS_QUEUE_PACKETS": str(size)}), (size, ""))
+            self.assertEqual(
+                quietly(egress_queue_packets, {"LI_EGRESS_QUEUE_PACKETS": str(size)}),
+                (size, ""),
+            )
 
     def test_a_value_bess_refuses_falls_back_and_says_so(self):
         # Each of these fails Queue::SetSize, which would leave the UPF with no pipeline.
@@ -37,7 +39,9 @@ class TestEgressSndbuf(unittest.TestCase):
         self.assertEqual(egress_port_args({}), {})
 
     def test_a_size_is_passed_to_the_port(self):
-        self.assertEqual(egress_port_args({"LI_X3_SNDBUF": "4194304"}), {"sndbuf": 4194304})
+        self.assertEqual(
+            egress_port_args({"LI_X3_SNDBUF": "4194304"}), {"sndbuf": 4194304}
+        )
 
     def test_a_value_setsockopt_refuses_falls_back_and_says_so(self):
         for raw in ("-1", "1073741824", "4MiB"):
