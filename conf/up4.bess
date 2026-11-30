@@ -323,7 +323,11 @@ li_x3_path = os.getenv('LI_X3_SOCKET_PATH', '/tmp/li_x3')
 # would refuse is replaced by the default (conf/li_egress.py), since a refused value
 # would leave this UPF without a pipeline, with a `li` block or without one.
 LI_EGRESS_QUEUE_PACKETS = li_egress.egress_queue_packets()
-liX3 = UnixSocketPort(name='liX3', path=li_x3_path)
+# LI_X3_SNDBUF, in bytes, sizes the send buffer of the socket's connected end, which
+# bessd writes. That buffer, and nothing on the reader's side, bounds how many copies
+# the socket holds while the shipper is not reading: about 93 of 1400 bytes at the
+# kernel's default. Unset, the kernel's default is kept.
+liX3 = UnixSocketPort(name='liX3', path=li_x3_path, **li_egress.egress_port_args())
 # Prepend the F-SEID (correlation) and the forwarding action (fwd_action) to each
 # LI copy. The action byte lets the Go X3 shipper tell the downlink copy (teed
 # after GTP-U encap, so a GTP-U packet toward the target) from the uplink copy
@@ -358,17 +362,19 @@ LI_TAG_BYTES = LI_TAG_FSEID_BYTES + LI_TAG_ACTION_BYTES
 # Buffer the duplicated copies inside the datapath before handing them to the
 # userspace shipper.
 #
-# Without this the egress is a hard cliff rather than a queue: the pipeline writes
-# packet batches of up to 32 to an AF_UNIX SEQPACKET socket whose receive queue
-# holds net.unix.max_dgram_qlen datagrams — 10 by default — and no reader can be
-# scheduled part-way through a batch, so any batch arriving on a non-empty queue
-# loses packets by arithmetic. What is lost is intercept product, and nothing
-# downstream can recover or even see it.
+# The copies are teed on whichever worker forwards the subscriber's packet, in
+# batches of up to 64. The Queue gathers them and hands them to the socket from its
+# own task on worker 0, so the forwarding workers never write to the socket
+# themselves, and counts what it cannot take, as the port counts a failed socket
+# write.
 #
-# A Queue turns that into elastic buffering with its own drain task, and counts its
-# overflow, as the port counts a failed socket write. Sized for a burst rather
-# than for sustained overload: if the shipper cannot keep up on average, no queue
-# depth saves it and the fault is reported instead.
+# It does not hold copies for a slow reader: its task dequeues every round, and
+# whatever the socket does not take then is dropped and counted by the port. So the
+# burst the egress absorbs while the shipper is not reading is the socket's own
+# capacity, which is bessd's send buffer on it (LI_X3_SNDBUF above), not the
+# reader's receive buffer and not net.unix.max_dgram_qlen, which does not limit a
+# connected SEQPACKET socket. If the shipper cannot keep up on average, no buffer
+# saves it and the loss is reported instead.
 liQueue::Queue(size=LI_EGRESS_QUEUE_PACKETS)
 liMerge::Merge() -> liQueue -> liX3out::PortOut(port='liX3')
 # The Queue is drained by its own task, so it needs a worker to run on. Worker 0

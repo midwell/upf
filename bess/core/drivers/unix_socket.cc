@@ -35,6 +35,7 @@
 #include <signal.h>
 
 #include <cerrno>
+#include <climits>
 #include <cstring>
 
 #include "unix_socket.h"
@@ -82,6 +83,23 @@ void UnixSocketAcceptThread::Run() {
         LOG(WARNING) << "Ignoring additional client\n";
         close(fd);
       } else {
+        // Before the descriptor is published: the port may write to it at once.
+        if (owner_->sndbuf_ > 0) {
+          int err = SetSocketSendBuffer(fd, owner_->sndbuf_);
+          if (err) {
+            errno = err;
+            PLOG(WARNING) << "setsockopt(SO_SNDBUF, " << owner_->sndbuf_ << ")";
+          }
+          // Without CAP_NET_ADMIN the request is capped at net.core.wmem_max,
+          // silently, so the size the socket got is logged, as the kernel
+          // reports it (doubled).
+          int effective = 0;
+          socklen_t len = sizeof(effective);
+          if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &effective, &len) == 0) {
+            LOG(INFO) << owner_->name() << ": client send buffer " << effective
+                      << " bytes (sndbuf " << owner_->sndbuf_ << ")";
+          }
+        }
         owner_->client_fd_ = fd;
         if (owner_->confirm_connect_) {
           // Send confirmation that we've accepted their connect().
@@ -114,6 +132,16 @@ void UnixSocketPort::ReplenishRecvVector(int cnt) {
   }
 }
 
+int SetSocketSendBuffer(int fd, int bytes) {
+  if (setsockopt(fd, SOL_SOCKET, SO_SNDBUFFORCE, &bytes, sizeof(bytes)) == 0) {
+    return 0;
+  }
+  if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)) == 0) {
+    return 0;
+  }
+  return errno;
+}
+
 CommandResponse UnixSocketPort::Init(const bess::pb::UnixSocketPortArg &arg) {
   const std::string path = arg.path();
   int num_txq = num_queues[PACKET_DIR_OUT];
@@ -132,6 +160,12 @@ CommandResponse UnixSocketPort::Init(const bess::pb::UnixSocketPortArg &arg) {
   }
 
   confirm_connect_ = arg.confirm_connect();
+
+  // setsockopt takes an int, and the kernel doubles it.
+  if (arg.sndbuf() < 0 || arg.sndbuf() > INT_MAX / 2) {
+    return CommandFailure(EINVAL, "sndbuf must be in [0, %d]", INT_MAX / 2);
+  }
+  sndbuf_ = static_cast<int>(arg.sndbuf());
 
   listen_fd_ = socket(AF_UNIX, SOCK_SEQPACKET, 0);
   if (listen_fd_ < 0) {

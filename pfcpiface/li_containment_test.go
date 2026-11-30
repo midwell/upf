@@ -162,9 +162,9 @@ func confFieldTag(t *testing.T, parsed *ast.File, field string) string {
 // the way a misspelled key is — on the LI object, where startLIShipper acts on it — and not by
 // failing the configuration load, which cmd/pfcpiface answers with Fatalln.
 //
-// A quoted number or a quoted boolean is the likeliest mistake in a hand-written file, and a
-// load that fails on it stops the user plane and prints the LI field's name in the general
-// operator log.
+// A quoted boolean, or a bare number where a string belongs, is the likeliest mistake in a
+// hand-written file, and a load that fails on it stops the user plane and prints the LI field's
+// name in the general operator log.
 func TestLiTypeErrorIsContainedNotFatal(t *testing.T) {
 	load := func(t *testing.T, body string) (Conf, error) {
 		t.Helper()
@@ -175,7 +175,7 @@ func TestLiTypeErrorIsContainedNotFatal(t *testing.T) {
 		return LoadConfigFile(path)
 	}
 
-	for _, value := range []string{`"x3_rcvbuf": "65536"`, `"keepalive_disabled": "false"`} {
+	for _, value := range []string{`"tf_id": 65536`, `"keepalive_disabled": "false"`} {
 		t.Run(value, func(t *testing.T) {
 			conf, err := load(t, `{"mode": "dpdk", "li": {"x3_sockaddr": "/x3", "ne_id": "u", `+value+`}}`)
 			if err != nil {

@@ -6,7 +6,7 @@ import contextlib
 import io
 import unittest
 
-from conf.li_egress import egress_queue_packets
+from conf.li_egress import egress_port_args, egress_queue_packets, egress_sndbuf
 
 
 def quietly(fn, env):
@@ -29,6 +29,21 @@ class TestEgressQueuePackets(unittest.TestCase):
             size, err = quietly(egress_queue_packets, {"LI_EGRESS_QUEUE_PACKETS": raw})
             self.assertEqual(size, 16384, raw)
             self.assertIn("LI_EGRESS_QUEUE_PACKETS", err, raw)
+
+
+class TestEgressSndbuf(unittest.TestCase):
+    def test_unset_keeps_the_kernel_default_and_passes_nothing(self):
+        self.assertEqual(egress_sndbuf({}), 0)
+        self.assertEqual(egress_port_args({}), {})
+
+    def test_a_size_is_passed_to_the_port(self):
+        self.assertEqual(egress_port_args({"LI_X3_SNDBUF": "4194304"}), {"sndbuf": 4194304})
+
+    def test_a_value_setsockopt_refuses_falls_back_and_says_so(self):
+        for raw in ("-1", "1073741824", "4MiB"):
+            args, err = quietly(egress_port_args, {"LI_X3_SNDBUF": raw})
+            self.assertEqual(args, {}, raw)
+            self.assertIn("LI_X3_SNDBUF", err, raw)
 
 
 if __name__ == "__main__":

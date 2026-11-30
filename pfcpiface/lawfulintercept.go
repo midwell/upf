@@ -38,10 +38,11 @@ const (
 	maxReconnectDelay = 5 * time.Second
 )
 
-// Punting copies to userspace has a ceiling, and the socket that carries them
-// holds only as many datagrams as net.unix.max_dgram_qlen allows — 10 by default,
-// which a burst fills instantly. Everything the read loop does before returning to
-// Read is time that queue spends filling, so the loop does nothing but read and
+// Punting copies to userspace has a ceiling: the socket that carries them holds
+// only what bessd's send buffer on it allows (about 93 copies of 1400 bytes at the
+// kernel default; LI_X3_SNDBUF in the pipeline raises it), and nothing on this,
+// the reading, side changes that. Everything the read loop does before returning
+// to Read is time that buffer spends filling, so the loop does nothing but read and
 // hand off; parsing, task lookup and PDU framing happen on workers.
 const (
 	// liFrameQueueDepth absorbs a burst that arrives faster than it can be framed. It is
@@ -63,13 +64,6 @@ const (
 // configured, and it logs nothing that reveals which subscriber is intercepted.
 type liShipper struct {
 	sockAddr string
-	// rcvBuf is the punt-socket receive buffer this element was configured with, kept
-	// so reconnect can re-apply it. A reconnected socket is a new socket and starts
-	// at the kernel default: the deepening survives the first dial and not the
-	// second, so an element that has reconnected once quietly runs with a fraction
-	// of the egress capacity it was deployed with, and the only symptom is copies
-	// dropped under burst.
-	rcvBuf   int
 	sock     net.Conn
 	reporter neIssueReporter // nil when NE-initiated reporting is not configured
 	// tasks holds the LI_T3 triggers installed by the CC-TF, indexed by the
@@ -239,7 +233,6 @@ func startLIShipper(cfg *LiConfig, client pb.BESSControlClient, u *upf) error {
 	// nothing else in this process can see either.
 	s := &liShipper{
 		sockAddr:  cfg.X3SockAddr,
-		rcvBuf:    cfg.X3RcvBuf,
 		enabler:   enabler,
 		tlsConfig: mat.ClientTLS(),
 		keepalive: keepaliveConfig(*cfg, issueReporter),
@@ -331,31 +324,6 @@ func startLIShipper(cfg *LiConfig, client pb.BESSControlClient, u *upf) error {
 // they go through the datapath's untimed path (sendDuplicationPush).
 func (u *upf) newInterceptionEnabler(report func(issueType, description string)) *ccEnabler {
 	return newCCEnabler(nil, u.sendDuplicationPush, report)
-}
-
-// setPuntReadBuffer asks the kernel for a deeper receive buffer on the egress
-// socket, so a burst of duplicated packets is absorbed rather than discarded on
-// the datapath's write.
-//
-// On its own this achieves little, and it is worth being explicit about why: an
-// AF_UNIX SEQPACKET socket refuses a write once its receive queue holds
-// net.unix.max_dgram_qlen *datagrams*, which defaults to 10 and is not affected by
-// the buffer size at all. The byte budget only starts to bind after that queue
-// limit is raised, which is a deployment matter — the sysctl is per network
-// namespace, so the pod needs it set before this socket is created.
-func setPuntReadBuffer(sock net.Conn, size int) {
-	if size <= 0 {
-		return
-	}
-
-	if c, ok := sock.(*net.UnixConn); ok {
-		// Best-effort: the kernel caps the request at net.core.rmem_max, and a
-		// smaller-than-requested buffer is still better than the default. Nothing is
-		// logged either way — a failure here degrades capacity, and capacity
-		// problems are reported by the egress monitor rather than announced.
-		//nolint:errcheck // best-effort tuning; degraded capacity is reported by the egress monitor
-		_ = c.SetReadBuffer(size)
-	}
 }
 
 // faultProbes are the conditions this element can answer for when its triggering function
@@ -951,7 +919,6 @@ func (s *liShipper) establish() {
 		var d net.Dialer
 		sock, err := d.DialContext(context.Background(), "unixpacket", s.sockAddr)
 		if err == nil {
-			setPuntReadBuffer(sock, s.rcvBuf)
 			s.sock = sock
 			s.egressDown.Store(false)
 
