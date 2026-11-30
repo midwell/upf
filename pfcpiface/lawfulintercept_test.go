@@ -9,10 +9,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1321,5 +1323,77 @@ func TestEstablishDoesNotSleepBeforeItsFirstAttempt(t *testing.T) {
 	}
 	if s.sock != nil {
 		_ = s.sock.Close()
+	}
+}
+
+// TestARedialToATakenSlotBacksOffAndStaysDown: bessd keeps one client and closes any
+// other as soon as it has accepted it, and the dial succeeds before that, so a shipper
+// that redials on every close redials as fast as the kernel answers while another
+// client holds the slot, and reports the egress up after every dial. It must back off,
+// and answer that the egress is down for as long as no connection lasts.
+func TestARedialToATakenSlotBacksOffAndStaysDown(t *testing.T) {
+	addr := filepath.Join(t.TempDir(), "li-x3.sock")
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unixpacket", addr)
+	if err != nil {
+		t.Skipf("unixpacket sockets unavailable here: %v", err)
+	}
+	defer ln.Close()
+
+	// Every connection is closed as soon as it is accepted, until hold is set; then
+	// the next one is kept.
+	var accepted, hold atomic.Int64
+	kept := make(chan net.Conn, 1)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			if hold.Load() == 1 {
+				kept <- c
+
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	s := &liShipper{sockAddr: addr, senders: make(map[string]x2x3.Sender)}
+	s.egressDown.Store(true)
+	egress := s.faultProbes()[1]
+	go s.shipLoop()
+
+	// The first connection is counted up when it is made: nothing has yet said the slot
+	// is taken. From the first close on, the egress must read down throughout.
+	waitUntil(t, func() bool { return accepted.Load() >= 2 }, "the shipper never redialled")
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if egress() == nil {
+			t.Fatal("the egress read up between connections the datapath closed at once")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	// Backing off from 100 ms, about five dials fit in 1.5 s; without it, thousands.
+	if n := accepted.Load(); n > 12 {
+		t.Errorf("%d dials in about 1.5 s against a taken slot, want a backoff", n)
+	}
+
+	// The slot is freed: the next connection lasts, and the egress reads up again.
+	hold.Store(1)
+	var c net.Conn
+	select {
+	case c = <-kept:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the shipper never connected once the slot was free")
+	}
+	defer c.Close()
+	waitUntil(t, func() bool { return egress() == nil },
+		"a connection the datapath kept never counted the egress up")
+
+	// And the shipper kept it: a probation that ends by lasting is not a failed read.
+	_ = c.SetReadDeadline(time.Now().Add(2 * egressProbation))
+	if _, err := c.Read(make([]byte, 16)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("the shipper dropped a connection that lasted its probation: %v", err)
 	}
 }

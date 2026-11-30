@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,6 +37,11 @@ const (
 const (
 	minReconnectDelay = 100 * time.Millisecond
 	maxReconnectDelay = 5 * time.Second
+	// egressProbation is how long a connection to the egress must last, or deliver a
+	// copy, before it counts. bessd takes one client and closes any other as soon as it
+	// has accepted it, and connect() returns before that, so a dial that succeeds is not
+	// yet a connection the datapath kept.
+	egressProbation = 250 * time.Millisecond
 )
 
 // Punting copies to userspace has a ceiling: the socket that carries them holds
@@ -65,7 +71,16 @@ const (
 type liShipper struct {
 	sockAddr string
 	sock     net.Conn
-	reporter neIssueReporter // nil when NE-initiated reporting is not configured
+	// connectedAt is when sock was established and readOnSock whether a copy has been
+	// read on it since; together they tell a connection the datapath kept from one it
+	// closed at once. redialDelay is the backoff a redial owes after such connections,
+	// zero after one that lasted, and probation is set while a connection made after one
+	// that did not last has yet to show it will. All four are the shipping loop's alone.
+	connectedAt time.Time
+	readOnSock  bool
+	redialDelay time.Duration
+	probation   bool
+	reporter    neIssueReporter // nil when NE-initiated reporting is not configured
 	// tasks holds the LI_T3 triggers installed by the CC-TF, indexed by the
 	// F-SEID the datapath tags onto duplicated packets. It is what supplies the
 	// warrant XID and correlation identifier for each copy.
@@ -98,7 +113,8 @@ type liShipper struct {
 	senders map[string]x2x3.Sender // per MDF3 address, created on first use
 
 	// egressDown records that the datapath egress socket is not connected — from the
-	// moment a read on it fails until a redial succeeds. It is the state behind the
+	// moment a read on it fails until a redial succeeds, or, after a connection the
+	// datapath closed at once, until a new one has lasted (reconnect). It is the state behind the
 	// x3EgressDown probe, and it is a separate flag rather than a look at sock because
 	// sock is the shipping loop's to write and a probe answers on another goroutine.
 	egressDown atomic.Bool
@@ -539,6 +555,12 @@ func (s *liShipper) shipLoop() {
 
 	for {
 		n, err := s.sock.Read(buf)
+		if err != nil && s.probation && errors.Is(err, os.ErrDeadlineExceeded) {
+			// The connection lasted: the datapath kept it.
+			s.endProbation()
+
+			continue
+		}
 		if err != nil {
 			// The datapath X3 socket dropped (BESS restart / transient error). Do
 			// not die — that would silently disable interception for the life of
@@ -549,6 +571,11 @@ func (s *liShipper) shipLoop() {
 
 			continue
 		}
+
+		if s.probation {
+			s.endProbation()
+		}
+		s.readOnSock = true
 
 		if n <= liTagLen {
 			continue // tag only, no user-plane payload
@@ -889,16 +916,43 @@ func (s *liShipper) checkTag(tagged []byte) bool {
 // reconnect closes the dead X3 egress socket and redials it with capped
 // exponential backoff, blocking until the datapath socket is available again.
 //
-// The egress counts as down for exactly as long as this takes, which is what the
+// The egress counts as down for as long as this takes, and after a connection the
+// datapath closed at once until the next one has lasted, which is what the
 // x3EgressDown probe reports. Nothing else clears it: an element asked while the datapath is
 // away says so, and the same element asked after it returns does not.
+//
+// A connection that ended within egressProbation of being made, with nothing read on
+// it, is one the datapath closed at once: another client holds bessd's one slot. The
+// dial succeeds every time and the close follows every time, so the redial backs off
+// (minReconnectDelay doubling to maxReconnectDelay) and the egress stays down until a
+// connection lasts. Without that it redials as fast as the kernel answers.
 func (s *liShipper) reconnect() {
 	s.egressDown.Store(true)
 	if s.sock != nil {
 		_ = s.sock.Close()
 	}
 
+	if !s.readOnSock && !s.connectedAt.IsZero() && time.Since(s.connectedAt) < egressProbation {
+		switch {
+		case s.redialDelay == 0:
+			s.redialDelay = minReconnectDelay
+		case s.redialDelay < maxReconnectDelay:
+			s.redialDelay = min(2*s.redialDelay, maxReconnectDelay)
+		}
+		time.Sleep(s.redialDelay)
+	} else {
+		s.redialDelay = 0
+	}
+
 	s.establish()
+}
+
+// endProbation counts the connection: it lasted, or delivered a copy.
+func (s *liShipper) endProbation() {
+	s.probation = false
+	s.redialDelay = 0
+	_ = s.sock.SetReadDeadline(time.Time{})
+	s.egressDown.Store(false)
 }
 
 // establish dials the datapath egress and does not give up.
@@ -920,7 +974,17 @@ func (s *liShipper) establish() {
 		sock, err := d.DialContext(context.Background(), "unixpacket", s.sockAddr)
 		if err == nil {
 			s.sock = sock
-			s.egressDown.Store(false)
+			s.connectedAt = time.Now()
+			s.readOnSock = false
+			if s.redialDelay == 0 {
+				s.egressDown.Store(false)
+
+				return
+			}
+			// The connection before this one did not last, so this one is not counted
+			// up until it has lasted egressProbation or delivered a copy (shipLoop).
+			s.probation = true
+			_ = sock.SetReadDeadline(s.connectedAt.Add(egressProbation))
 
 			return
 		}
