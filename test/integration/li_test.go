@@ -10,6 +10,7 @@ import (
 	"github.com/omec-project/pfcpsim/pkg/pfcpsim/session"
 	"github.com/omec-project/upf-epc/pkg/fake_bess"
 	"github.com/wmnsk/go-pfcp/ie"
+	"github.com/wmnsk/go-pfcp/message"
 )
 
 // Datapath action values the PFCP agent installs into the BESS farLookup table.
@@ -203,4 +204,62 @@ func farOrFail(t *testing.T, when string, farID uint32) fake_bess.FakeFar {
 	}
 
 	return far
+}
+
+// TestAPipelineOfAnotherFARWidthRejectsTheSession is the rollout mismatch the farLookup
+// widening opens, in the direction a stock agent cannot detect: this agent writes seven
+// values to a pipeline whose farLookup declares six. BESS refuses each FAR with EINVAL in
+// a successful RPC, and the agent must answer the establishment rejected and leave
+// nothing of the session behind, rather than accept a session whose FARs never reached
+// the datapath, every packet of which would then be dropped at farLookup.
+func TestAPipelineOfAnotherFARWidthRejectsTheSession(t *testing.T) {
+	setup(t, ConfigDefault)
+	defer teardown(t)
+
+	bessFake.DeclareFarLookupValues(6)
+
+	pdrs := []*ie.IE{
+		session.NewPDRBuilder().MarkAsUplink().
+			WithMethod(session.Create).WithID(1).WithTEID(15).
+			WithN3Address(upfN3Address).WithSDFFilter(defaultSDFFilter).
+			WithFARID(uplinkFARID).AddQERID(1).BuildPDR(),
+		session.NewPDRBuilder().MarkAsDownlink().
+			WithMethod(session.Create).WithID(2).
+			WithUEAddress(ueAddress).WithSDFFilter(defaultSDFFilter).
+			WithFARID(downlinkFARID).AddQERID(1).BuildPDR(),
+	}
+	fars := []*ie.IE{
+		session.NewFARBuilder().
+			WithMethod(session.Create).WithID(uplinkFARID).WithDstInterface(ie.DstInterfaceCore).
+			WithAction(ActionForward).BuildFAR(),
+		session.NewFARBuilder().
+			WithMethod(session.Create).WithID(downlinkFARID).WithDstInterface(ie.DstInterfaceAccess).
+			WithAction(ActionForward).WithTEID(16).WithDownlinkIP(nodeBAddress).BuildFAR(),
+	}
+	qers := []*ie.IE{
+		session.NewQERBuilder().WithMethod(session.Create).WithID(1).WithQFI(0x09).
+			WithUplinkMBR(500000).WithDownlinkMBR(500000).WithUplinkGBR(0).WithDownlinkGBR(0).Build(),
+	}
+
+	if err := pfcpClient.SendSessionEstablishmentRequest(pdrs, fars, qers, nil); err != nil {
+		t.Fatalf("establishment request failed to send: %v", err)
+	}
+	resp, err := pfcpClient.PeekNextResponse()
+	if err != nil {
+		t.Fatalf("no response to the establishment: %v", err)
+	}
+	estResp, ok := resp.(*message.SessionEstablishmentResponse)
+	if !ok {
+		t.Fatalf("expected a SessionEstablishmentResponse, got %T", resp)
+	}
+	cause, err := estResp.Cause.Cause()
+	if err != nil {
+		t.Fatalf("the establishment carried no readable cause: %v", err)
+	}
+	if cause != ie.CauseRequestRejected {
+		t.Fatalf("a session whose FARs the datapath refused was answered with cause %d, want CauseRequestRejected (%d)",
+			cause, ie.CauseRequestRejected)
+	}
+
+	verifyNoEntries(t)
 }

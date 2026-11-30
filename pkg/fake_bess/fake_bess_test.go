@@ -5,6 +5,7 @@ package fake_bess
 
 import (
 	"context"
+	"syscall"
 	"testing"
 
 	"github.com/omec-project/upf-epc/pfcpiface/bess_pb"
@@ -148,33 +149,44 @@ func TestTheTablesCanBeReadWhileTheyAreBeingProgrammed(t *testing.T) {
 }
 
 // TestAFarWithTheWrongValueCountIsRefused: the datapath refuses a FAR whose value count is not
-// farLookup's, and the fake does too, so an agent writing a six-value FAR fails here
-// as it would against BESS.
+// farLookup's, and the fake does too, in the same shape: a successful RPC whose
+// CommandResponse carries EINVAL. The agent reads that as a refusal and rejects the session;
+// a gRPC error it would read as a request that did not complete, and answer accepted.
 func TestAFarWithTheWrongValueCountIsRefused(t *testing.T) {
 	b := NewFakeBESS()
 
-	add := func(em *bess_pb.ExactMatchCommandAddArg) error {
+	add := func(em *bess_pb.ExactMatchCommandAddArg) (*bess_pb.CommandResponse, error) {
 		arg, err := anypb.New(em)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = b.service.ModuleCommand(context.Background(), &bess_pb.CommandRequest{
+
+		return b.service.ModuleCommand(context.Background(), &bess_pb.CommandRequest{
 			Name: farLookupModuleName, Cmd: addCmd, Arg: arg,
 		})
-
-		return err
 	}
 
-	if err := add(farAddArg(0)); err != nil {
-		t.Fatalf("a seven-value FAR was refused: %v", err)
+	if resp, err := add(farAddArg(0)); err != nil || resp.GetError() != nil {
+		t.Fatalf("a seven-value FAR was refused: %v %v", err, resp.GetError())
 	}
 
 	six := farAddArg(0)
 	six.Values = six.Values[:6]
-	if err := add(six); err == nil {
-		t.Error("a six-value FAR was accepted")
+	resp, err := add(six)
+	if err != nil {
+		t.Fatalf("the refusal came back as a failed RPC, which the agent reads as accepted: %v", err)
+	}
+	if got := resp.GetError().GetCode(); got != int32(syscall.EINVAL) {
+		t.Errorf("a six-value FAR was answered with errno %d, want EINVAL (%d)", got, syscall.EINVAL)
 	}
 	if n := len(b.GetFarTableEntries()); n != 1 {
 		t.Errorf("%d FARs stored, want the one accepted", n)
+	}
+
+	// A pipeline of another release declares another width, and then the agent's is the
+	// one refused.
+	b.DeclareFarLookupValues(6)
+	if resp, err := add(farAddArg(1)); err != nil || resp.GetError().GetCode() != int32(syscall.EINVAL) {
+		t.Errorf("a seven-value FAR against a six-value farLookup was answered %v %v, want EINVAL", resp.GetError(), err)
 	}
 }

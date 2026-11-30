@@ -5,9 +5,11 @@ package fake_bess
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
+	"syscall"
 
 	"github.com/omec-project/upf-epc/logger"
 	"github.com/omec-project/upf-epc/pfcpiface/bess_pb"
@@ -184,13 +186,28 @@ type fakeBessService struct {
 	bess_pb.UnimplementedBESSControlServer
 	modules map[string]module
 	mtx     sync.Mutex
+	// farValues is the number of values farLookup declares, as the pipeline would.
+	farValues int
 }
 
 func newFakeBESSService() *fakeBessService {
 	return &fakeBessService{
-		modules: make(map[string]module),
+		modules:   make(map[string]module),
+		farValues: farLookupValues,
 	}
 }
+
+// moduleRefusal is a module declining a request over a healthy RPC. BESS answers that with
+// gRPC OK and a CommandResponse carrying the errno and the module's message, and the agent
+// reads it as the datapath refusing the rule. A gRPC error means something else to the
+// agent -- a request that did not complete, answered as accepted -- so a refusal returned
+// as one would have the fake accept what BESS refuses.
+type moduleRefusal struct {
+	code int32
+	msg  string
+}
+
+func (r *moduleRefusal) Error() string { return r.msg }
 
 // GetModuleState returns a snapshot of what a module has been programmed with, taken
 // under the lock the gRPC handlers write it under.
@@ -228,6 +245,7 @@ func (b *fakeBessService) unsafeGetOrAddModule(name string) module {
 			b.modules[name] = &exactMatchModule{
 				baseModule: baseModule{name: name},
 				entries:    nil,
+				values:     b.farValues,
 			}
 		case appQerModuleName, sessionQerModuleName:
 			b.modules[name] = &qosModule{
@@ -259,6 +277,11 @@ func (b *fakeBessService) ModuleCommand(ctx context.Context, request *bess_pb.Co
 
 	m := b.unsafeGetOrAddModule(request.Name)
 	if err := m.HandleRequest(request.Cmd, request.Arg); err != nil {
+		var refusal *moduleRefusal
+		if errors.As(err, &refusal) {
+			return &bess_pb.CommandResponse{Error: &bess_pb.Error{Code: refusal.code, Errmsg: refusal.msg}}, nil
+		}
+
 		return nil, err
 	}
 
@@ -469,6 +492,8 @@ type exactMatchModule struct {
 	mutex sync.Mutex
 	baseModule
 	entries []*bess_pb.ExactMatchCommandAddArg
+	// values is the number of values a rule must carry; zero checks nothing.
+	values int
 }
 
 // GetState returns copies of the entries: a caller reads them after the lock is
@@ -540,12 +565,15 @@ func (e *exactMatchModule) handleAddEntry(arg *anypb.Any) error {
 		return err
 	}
 
-	// BESS's ExactMatch refuses a rule whose value count is not the table's, so an agent
-	// and a pipeline that disagree on the FAR layout fail every insertion. The fake does
-	// the same, rather than storing a rule UnmarshalFar cannot read.
-	if e.Name() == farLookupModuleName && len(em.GetValues()) != farLookupValues {
-		return status.Errorf(codes.InvalidArgument,
-			"rule has incorrect number of values. Need %d, has %d", farLookupValues, len(em.GetValues()))
+	// BESS's ExactMatch refuses a rule whose value count is not the table's (EINVAL, in the
+	// CommandResponse of a successful RPC), so an agent and a pipeline that disagree on the
+	// FAR layout fail every insertion. The fake does the same, the same way, rather than
+	// storing a rule UnmarshalFar cannot read.
+	if e.values != 0 && len(em.GetValues()) != e.values {
+		return &moduleRefusal{
+			code: int32(syscall.EINVAL),
+			msg:  fmt.Sprintf("rule has incorrect number of values. Need %d, has %d", e.values, len(em.GetValues())),
+		}
 	}
 
 	var existing *bess_pb.ExactMatchCommandAddArg
