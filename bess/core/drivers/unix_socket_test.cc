@@ -17,8 +17,8 @@ namespace {
 
 constexpr size_t kDatagram = 1400;
 
-// Datagrams of kDatagram bytes the writing end of a connected SEQPACKET pair takes,
-// with nothing reading the other end, before it would block.
+// Datagrams of kDatagram bytes the writing end of a connected SEQPACKET pair
+// takes, with nothing reading the other end, before it would block.
 int QueuedBeforeFull(int writer) {
   std::vector<char> buf(kDatagram, 'x');
   int n = 0;
@@ -41,10 +41,10 @@ struct Pair {
   int fds[2];
 };
 
-// The port's sndbuf argument: a larger send buffer on the end the port writes lets
-// the socket hold more packets while the client is not reading. Without CAP_NET_ADMIN
-// the request is capped at net.core.wmem_max, which is still above the default it
-// starts from.
+// The port's sndbuf argument: a larger send buffer on the end the port writes
+// lets the socket hold more packets while the client is not reading. Without
+// CAP_NET_ADMIN the request is capped at net.core.wmem_max, which is still
+// above the default it starts from.
 TEST(UnixSocketSendBuffer, ALargerSendBufferHoldsMoreDatagrams) {
   Pair base, raised;
   ASSERT_EQ(0, SetSocketSendBuffer(raised.writer(), 4 << 20));
@@ -56,9 +56,9 @@ TEST(UnixSocketSendBuffer, ALargerSendBufferHoldsMoreDatagrams) {
   EXPECT_GT(with_raised, by_default);
 }
 
-// Why the argument is on the writer: the reader's receive buffer does not change how
-// many datagrams a connected SEQPACKET socket holds, so a client asking for a larger
-// one gains nothing.
+// Why the argument is on the writer: the reader's receive buffer does not
+// change how many datagrams a connected SEQPACKET socket holds, so a client
+// asking for a larger one gains nothing.
 TEST(UnixSocketSendBuffer, TheReadersReceiveBufferDoesNotRaiseIt) {
   Pair base, reader_raised;
   int rcvbuf = 4 << 20;

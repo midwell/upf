@@ -1684,10 +1684,11 @@ func (b *bess) setActionValue(f far) uint8 {
 }
 
 // setFwdActionValue returns the value the pipeline's executeFAR splits on. It is
-// the action value plus the two Lawful Interception variants, which route a
-// forwarding packet through the content-duplication tee as well as onward to the
-// subscriber. Kept separate from setActionValue because that attribute is also
-// the GTP-U PDU Session Container PDU Type and cannot carry these values.
+// the action value plus the three Lawful Interception variants (downlink, uplink,
+// and uplink toward another UPF), which route a forwarding packet through the
+// content-duplication tee as well as onward to the subscriber. Kept separate from
+// setActionValue because that attribute is also the GTP-U PDU Session Container PDU
+// Type and cannot carry these values.
 func (b *bess) setFwdActionValue(f far) uint8 {
 	if (f.applyAction&ActionForward) != 0 && f.Duplicates() {
 		switch f.dstIntf {

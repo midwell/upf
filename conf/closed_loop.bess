@@ -334,8 +334,8 @@ li_x3_path = os.getenv('LI_X3_SOCKET_PATH', '/tmp/li_x3')
 LI_EGRESS_QUEUE_PACKETS = li_egress.egress_queue_packets()
 # LI_X3_SNDBUF, in bytes, sizes the send buffer of the socket's connected end, which
 # bessd writes. That buffer, and nothing on the reader's side, bounds how many copies
-# the socket holds while the shipper is not reading: about 93 of 1400 bytes at the
-# kernel's default. Unset, the kernel's default is kept.
+# the socket holds while the shipper is not reading: about 93 of 1400 bytes with
+# net.core.wmem_default at Linux's usual 212992. Unset, the kernel's default is kept.
 liX3 = UnixSocketPort(name='liX3', path=li_x3_path, **li_egress.egress_port_args())
 # Prepend the F-SEID (correlation) and the forwarding action (fwd_action) to each
 # LI copy. The action byte lets the Go X3 shipper tell the downlink copy (teed
@@ -368,7 +368,7 @@ LI_TAG_BYTES = LI_TAG_FSEID_BYTES + LI_TAG_ACTION_BYTES
 # attributes, so handing the subscriber the metadata-less copy instead would stop
 # a tasked subscriber's usage being measured correctly.
 #
-# Buffer the duplicated copies inside the datapath before handing them to the
+# Gather the duplicated copies inside the datapath before handing them to the
 # userspace shipper.
 #
 # The copies are teed on whichever worker forwards the subscriber's packet, in

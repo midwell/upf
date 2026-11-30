@@ -51,8 +51,8 @@ class UnixSocketPort;
 
 /*!
  * Requests a send buffer of `bytes` on `fd`: SO_SNDBUFFORCE, which may exceed
- * net.core.wmem_max, and SO_SNDBUF, which that limit caps, where the process may
- * not. Returns 0, or the errno of the SO_SNDBUF attempt.
+ * net.core.wmem_max, and SO_SNDBUF, which that limit caps, where the process
+ * may not. Returns 0, or the errno of the SO_SNDBUF attempt.
  */
 int SetSocketSendBuffer(int fd, int bytes);
 

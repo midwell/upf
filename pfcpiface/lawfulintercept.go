@@ -45,11 +45,12 @@ const (
 )
 
 // Punting copies to userspace has a ceiling: the socket that carries them holds
-// only what bessd's send buffer on it allows (about 93 copies of 1400 bytes at the
-// kernel default; LI_X3_SNDBUF in the pipeline raises it), and nothing on this,
-// the reading, side changes that. Everything the read loop does before returning
-// to Read is time that buffer spends filling, so the loop does nothing but read and
-// hand off; parsing, task lookup and PDU framing happen on workers.
+// only what bessd's send buffer on it allows (about 93 copies of 1400 bytes with
+// Linux's usual 212992-byte default; LI_X3_SNDBUF in the pipeline raises it), and
+// nothing on this, the reading, side changes that. Everything the read loop does
+// before returning to Read is time that buffer spends filling, so the loop does
+// nothing but read and hand off; parsing, task lookup and PDU framing happen on
+// workers.
 const (
 	// liFrameQueueDepth absorbs a burst that arrives faster than it can be framed. It is
 	// the total across the workers' queues, so the buffers it can hold do not grow with
@@ -114,9 +115,10 @@ type liShipper struct {
 
 	// egressDown records that the datapath egress socket is not connected — from the
 	// moment a read on it fails until a redial succeeds, or, after a connection the
-	// datapath closed at once, until a new one has lasted (reconnect). It is the state behind the
-	// x3EgressDown probe, and it is a separate flag rather than a look at sock because
-	// sock is the shipping loop's to write and a probe answers on another goroutine.
+	// datapath closed at once, until a new one has lasted (reconnect). It is the state
+	// behind the x3EgressDown probe, and it is a separate flag rather than a look at sock
+	// because sock is the shipping loop's to write and a probe answers on another
+	// goroutine.
 	egressDown atomic.Bool
 
 	// punted carries copies from the socket read to the framing workers, one queue per
