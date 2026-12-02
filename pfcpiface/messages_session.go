@@ -1299,7 +1299,9 @@ func (pConn *PFCPConn) handleSessionReportResponse(msg message.Message) error {
 		unlockSession := upf.ccEnabler.lockSession(seid)
 		defer unlockSession()
 
-		cause, finished, confirmed := upf.sendRemoval(sessItem.rulesToRemove())
+		rules := sessItem.rulesToRemove()
+
+		cause, finished, confirmed := upf.sendRemoval(rules)
 		if cause == ie.CauseRequestRejected {
 			return errProcess(
 				ErrOperationFailedWithParam("delete session from datapath", "seid", seid))
@@ -1309,7 +1311,7 @@ func (pConn *PFCPConn) handleSessionReportResponse(msg message.Message) error {
 		// be duplicating, is reported before its record goes. (The deletion handler refuses
 		// the request instead, so the session stays and the SMF can retry.)
 		if !confirmed {
-			upf.ccEnabler.removalUnconfirmed(seid, sessItem.fars, "a local session deletion")
+			upf.ccEnabler.removalUnconfirmed(seid, rules.fars, "a local session deletion")
 		}
 
 		// The address goes back to the pool here or never, because nothing can return it

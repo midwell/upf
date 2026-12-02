@@ -327,7 +327,8 @@ func (pConn *PFCPConn) executeShutdown() {
 		// address, and once the session is forgotten nothing names them. So the address
 		// is released only once a removal of its rules has finished; the sessions whose
 		// removal did not are retried together below.
-		cause, finished, _ := pConn.upf.sendRemoval(sess.rulesToRemove())
+		rules := sess.rulesToRemove()
+		cause, finished, _ := pConn.upf.sendRemoval(rules)
 
 		// The datapath's answer, consulted rather than discarded. This path deletes every
 		// session of an association at once, so it storms the datapath with one batch per
@@ -339,7 +340,7 @@ func (pConn *PFCPConn) executeShutdown() {
 		// A refused removal is not retried — the retry below is for removals that did not
 		// finish, and the association is going away — so the remedy is to say so.
 		if cause == ie.CauseRequestRejected {
-			pConn.upf.ccEnabler.abandonedDuplication(sess.localSEID, sess.fars, "an association teardown")
+			pConn.upf.ccEnabler.abandonedDuplication(sess.localSEID, rules.fars, "an association teardown")
 		}
 
 		// Lawful Interception: a FAR delete the datapath did not answer leaves the removal
@@ -411,18 +412,26 @@ func (pConn *PFCPConn) retryUnfinishedRemovals(sessions []PFCPSession) {
 		seids[i] = s.localSEID
 	}
 
+	// What each removal names, so that the reports below are about the same FARs:
+	// rulesToRemove includes those a refused modification left behind, which the session's
+	// own rules do not name and which may be duplicating too.
+	rules := make([]PacketForwardingRules, len(sessions))
+	for i, s := range sessions {
+		rules[i] = s.rulesToRemove()
+	}
+
 	unlockSessions := pConn.upf.ccEnabler.lockSessions(seids)
 	defer unlockSessions()
 
 	var wg sync.WaitGroup
 
-	for i, s := range sessions {
+	for i := range sessions {
 		wg.Add(1)
 
 		go func() {
 			defer wg.Done()
 
-			causes[i], finished[i], confirmed[i] = pConn.upf.sendRemoval(s.rulesToRemove())
+			causes[i], finished[i], confirmed[i] = pConn.upf.sendRemoval(rules[i])
 		}()
 	}
 
@@ -439,9 +448,9 @@ func (pConn *PFCPConn) retryUnfinishedRemovals(sessions []PFCPSession) {
 		// reports read.
 		switch {
 		case causes[i] == ie.CauseRequestRejected:
-			pConn.upf.ccEnabler.abandonedDuplication(s.localSEID, s.fars, "an association teardown")
+			pConn.upf.ccEnabler.abandonedDuplication(s.localSEID, rules[i].fars, "an association teardown")
 		case !confirmed[i]:
-			pConn.upf.ccEnabler.removalUnconfirmed(s.localSEID, s.fars, "an association teardown")
+			pConn.upf.ccEnabler.removalUnconfirmed(s.localSEID, rules[i].fars, "an association teardown")
 		}
 
 		if finished[i] {

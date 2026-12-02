@@ -4,6 +4,7 @@
 package pfcpiface
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -345,6 +346,142 @@ func TestARolledBackCreatedFARWhoseDeleteWasNotAnsweredIsReported(t *testing.T) 
 
 	t.Errorf("a created duplicating FAR whose rollback delete was not answered was left without "+
 		"a report. Reported: %v", *described)
+}
+
+// rolledBackDuplicationLeftUnconfirmed is a session holding, in unconfirmed, a duplicating FAR a
+// refused modification created and whose rollback delete was not answered -- while none of the
+// session's own FARs is duplicating. The warrant names an address only the created PDR matches,
+// so a report about this session's removal can only come from the FAR its removal names from
+// unconfirmed. The deletion batches after the rollback's are answered from deletes.
+func rolledBackDuplicationLeftUnconfirmed(
+	t *testing.T, deletes ...deleteAnswer,
+) (*PFCPConn, *ccEnabler, *[]string, *[]string) {
+	t.Helper()
+
+	pConn, dp, e, reported, described := rejectionConnDescribed(t)
+
+	const (
+		seid    = teardownSEID
+		ownUE   = "10.250.0.21"
+		addedUE = "10.250.0.22"
+	)
+
+	// executeShutdown reads the peer address and closes the socket, and RemoveSession saves
+	// the session's metrics.
+	pConn.Conn = teardownConn(t, nil).Conn
+	pConn.shutdown = make(chan struct{})
+	pConn.InstrumentPFCP = noopMetrics{}
+
+	s := liStoredSession(seid, ownUE)
+	s.metrics = &metrics.Session{}
+
+	if err := pConn.store.PutSession(s); err != nil {
+		t.Fatal(err)
+	}
+
+	if !e.tasks.Activate(types.InterceptTask{
+		XID:      testXIDPrimary,
+		Products: []types.ProductType{types.ProductCC},
+		Targets:  []types.TargetIdentifier{ueAddr(addedUE)},
+	}) {
+		t.Fatal("Activate failed")
+	}
+
+	e.reparse()
+	e.retaskAndWait()
+
+	pConn.upf.datapath = &scriptedLIDeleteDP{
+		liRefusingDP: dp,
+		deletes:      append([]deleteAnswer{deleteUnanswered}, deletes...),
+	}
+
+	// As in TestARolledBackCreatedFARWhoseDeleteWasNotAnsweredIsReported: a created downlink
+	// rule the warrant selects, then a Remove FAR of a FAR the session does not hold, which
+	// fails after the push and rolls the created rules back.
+	if _, err := pConn.handleSessionModificationRequest(
+		message.NewSessionModificationRequest(0, 0, seid, 1, 0,
+			ie.NewCreatePDR(
+				ie.NewPDRID(5),
+				ie.NewPrecedence(10),
+				ie.NewPDI(
+					ie.NewSourceInterface(ie.SrcInterfaceCore),
+					ie.NewUEIPAddress(0x2, addedUE, "", 0, 0),
+				),
+				ie.NewFARID(5),
+			),
+			ie.NewCreateFAR(
+				ie.NewFARID(5),
+				ie.NewApplyAction(ActionForward),
+				ie.NewForwardingParameters(ie.NewDestinationInterface(ie.DstInterfaceAccess)),
+			),
+			ie.NewRemoveFAR(ie.NewFARID(99)),
+		)); err == nil {
+		t.Fatal("a modification removing a FAR the session does not hold was reported as succeeding")
+	}
+
+	if !dp.sawDuplicating(5) {
+		t.Fatal("precondition: the created FAR was not pushed as duplicating")
+	}
+
+	stored, ok := pConn.store.GetSession(seid)
+	if !ok {
+		t.Fatal("precondition: the session is not stored")
+	}
+
+	if !slices.ContainsFunc(stored.unconfirmed.fars, func(f far) bool { return f.farID == 5 }) {
+		t.Fatalf("precondition: the created FAR is not kept for the session's removal: %v",
+			stored.unconfirmed)
+	}
+
+	if e.mayBeDuplicating(seid, stored.fars) {
+		t.Fatal("precondition: one of the session's own FARs may be duplicating, so a report " +
+			"would not show that the FAR kept in unconfirmed was considered")
+	}
+
+	*reported, *described = nil, nil
+
+	return pConn, e, reported, described
+}
+
+// TestARemovalReportNamesTheFARsARefusedModificationLeft: a duplicating FAR a refused modification
+// created, whose rollback delete was not answered, is kept for the session's removal, which names
+// it. When that removal is refused or not confirmed and the session is forgotten, the report has
+// to consider that FAR too -- it is the one rule of the session that was duplicating, and nothing
+// will name it again.
+func TestARemovalReportNamesTheFARsARefusedModificationLeft(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		deletes []deleteAnswer
+		wording string
+	}{
+		{"teardown removal refused", []deleteAnswer{deleteRefused}, refusedWording},
+		{"teardown retry refused", []deleteAnswer{deleteUnanswered, deleteRefused}, refusedWording},
+		{"teardown retry unanswered", []deleteAnswer{deleteUnanswered, deleteUnanswered}, unconfirmedWording},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pConn, _, reported, described := rolledBackDuplicationLeftUnconfirmed(t, tc.deletes...)
+
+			pConn.executeShutdown()
+
+			assertOneAbandonedReport(t, *reported, *described, tc.name, tc.wording)
+		})
+	}
+
+	t.Run("local deletion unanswered", func(t *testing.T) {
+		pConn, _, reported, described := rolledBackDuplicationLeftUnconfirmed(t, deleteUnanswered)
+
+		if err := pConn.handleSessionReportResponse(message.NewSessionReportResponse(0, 0, teardownSEID,
+			1, 0, ie.NewCause(ie.CauseSessionContextNotFound))); err != nil {
+			t.Fatalf("the local deletion was refused: %v", err)
+		}
+
+		if _, held := pConn.store.GetSession(teardownSEID); held {
+			t.Fatal("precondition: the session was not deleted locally")
+		}
+
+		assertOneAbandonedReport(t, *reported, *described, "a local deletion whose FAR delete "+
+			"was not answered", unconfirmedWording)
+	})
 }
 
 // TestATeardownWithoutLIRetriesAnUnansweredDeleteWithoutAnEnabler: a UPF with no li block has no
