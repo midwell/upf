@@ -315,9 +315,10 @@ packetReplica:1 -> closedLoop::PortOut(port='closedLoop')
 # forward. Each packet is teed: copy 0 continues to the subscriber (uplink/downlink
 # preserved), copy 1 is tagged with the F-SEID and the forwarding action and pushed to a
 # userspace socket where the Go LI X3 shipper frames it per ETSI TS 103 221-2 and
-# delivers it to the MDF3. Built from stock BESS modules (Replicate / GenericEncap /
-# GenericDecap / Queue / UnixSocketPort); the one core change is bess::Packet::copy,
-# which Replicate calls for the copy of a packet grown into its headroom.
+# delivers it to the MDF3. Built from existing BESS modules (Replicate / GenericEncap /
+# GenericDecap / Queue / UnixSocketPort). Two are changed in C++: bess::Packet::copy,
+# which Replicate calls for the copy of a packet grown into its headroom, and
+# UnixSocketPort, which takes the sndbuf argument passed below.
 #
 # The tee sits at the forwarding stage, downstream of QER policing
 # (appQERLookup/sessionQERLookup run earlier), so the subscriber's traffic is
