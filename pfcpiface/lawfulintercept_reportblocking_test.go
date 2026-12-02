@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/omec-project/util/li/mtls"
+	"github.com/omec-project/util/li/store"
 	"github.com/omec-project/util/li/types"
 	"github.com/omec-project/util/li/x1"
 	"github.com/omec-project/util/li/x2x3"
@@ -191,7 +192,7 @@ func TestARefusedX1RequestIsAnsweredWithoutWaitingOnTheReporter(t *testing.T) {
 	cfg := &LiConfig{NEID: testNEID, TFID: testTFID, X1Listen: freeLocalAddr(t)}
 
 	reporter := &slowFormReporter{block: 10 * time.Second}
-	if _, startErr := startTriggerListener(cfg, upfMat.ServerTLS(), reporter, nil,
+	if startErr := startTriggerListener(cfg, store.New(), upfMat.ServerTLS(), reporter, nil,
 		x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil, nil); startErr != nil {
 		t.Fatalf("startTriggerListener: %v", startErr)
 	}

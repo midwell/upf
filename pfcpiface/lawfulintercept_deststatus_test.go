@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/omec-project/util/li/mtls"
+	"github.com/omec-project/util/li/store"
 	"github.com/omec-project/util/li/x1"
 	"github.com/omec-project/util/li/x2x3"
 )
@@ -45,7 +46,7 @@ func TestTheTriggeringFunctionIsToldWhenX3DeliveryIsDown(t *testing.T) {
 	cfg := &LiConfig{NEID: testNEID, TFID: testTFID, X1Listen: freeLocalAddr(t)}
 
 	down := false
-	if _, err := startTriggerListener(cfg, upfMat.ServerTLS(), nil, nil,
+	if err := startTriggerListener(cfg, store.New(), upfMat.ServerTLS(), nil, nil,
 		x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil,
 		func(a string) bool { return down && a == addr }); err != nil {
 		t.Fatalf("startTriggerListener: %v", err)

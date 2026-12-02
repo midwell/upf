@@ -40,7 +40,8 @@ func TestTheTriggerListenerStartsTheTaskFaultWatcher(t *testing.T) {
 	t.Cleanup(enabler.stop)
 
 	cfg := &LiConfig{NEID: testNEID, TFID: testTFID, X1Listen: freeLocalAddr(t)}
-	tasks, err := startTriggerListener(cfg, upfMat.ServerTLS(), admf.reporter(), enabler,
+	tasks := store.New()
+	err = startTriggerListener(cfg, tasks, upfMat.ServerTLS(), admf.reporter(), enabler,
 		x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil, nil)
 	if err != nil {
 		t.Fatalf("startTriggerListener: %v", err)

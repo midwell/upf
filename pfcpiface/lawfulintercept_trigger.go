@@ -32,8 +32,12 @@ import (
 // session has no trigger must not be delivered, since it could only be labelled
 // with an XID no mediation function can attribute.
 
-// startTriggerListener binds the LI_T3 triggering interface and returns the task
-// store the shipper matches duplicated content against.
+// startTriggerListener binds the LI_T3 triggering interface over tasks, the task store the
+// shipper matches duplicated content against.
+//
+// The store is the caller's, built before this is called, because the interface serves from
+// the moment it is bound: a request answered before the caller held the store would read the
+// caller's fields while they were still being written.
 //
 // The bind is synchronous so a failure reaches the caller: a CC-POI that looks
 // enabled but can never be tasked performs no interception, and the whole point
@@ -44,23 +48,22 @@ import (
 // The probes are the conditions this element can be asked about. They are the
 // shipper's, since the knowledge is the shipper's, and are passed in rather than
 // built here because this function owns the interface and not the delivery.
-func startTriggerListener(cfg *LiConfig, serverTLS *tls.Config, reporter neIssueReporter,
-	enabler *ccEnabler, ids *x2x3.Identity, onTasking func(),
+func startTriggerListener(cfg *LiConfig, tasks *store.Store, serverTLS *tls.Config,
+	reporter neIssueReporter, enabler *ccEnabler, ids *x2x3.Identity, onTasking func(),
 	unreachable func(addr string) bool, probes ...x1.FaultProbe,
-) (*store.Store, error) {
+) error {
 	// Parse the keepalive timers before anything is bound. Doing it afterwards would
-	// leave a listener accepting and applying tasking into a store this function had
-	// already abandoned by returning an error — an element that looks un-tasked to
-	// its operator while quietly holding warrants.
+	// leave a listener accepting and applying tasking into a store the caller abandons
+	// when this returns an error — an element that looks un-tasked to its operator while
+	// quietly holding warrants.
 	keepalive, err := keepaliveProcedure(cfg)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// The X1 reporter, where one is configured: the keepalive procedure's reports and the
 	// task-fault watcher need the reporter itself, not just its notifications.
 	x1Reporter, _ := reporter.(*x1.Reporter)
 
-	tasks := store.New()
 	// setTasks rather than an assignment: it also parses what the store holds, so the
 	// shipping path is not left falling back to the one criterion a bare store lookup
 	// can answer until the first tasking change happens to rebuild it.
@@ -225,7 +228,7 @@ func startTriggerListener(cfg *LiConfig, serverTLS *tls.Config, reporter neIssue
 			reporter.Notify(x1.NEIssueX1ListenFailed, "X1 listener bind failed")
 		}
 
-		return nil, fmt.Errorf("li: X1 listen on %s: %w", cfg.X1Listen, err)
+		return fmt.Errorf("li: X1 listen on %s: %w", cfg.X1Listen, err)
 	}
 
 	// Mutual TLS with the identity binding checked per message by x1.Server: the
@@ -257,7 +260,7 @@ func startTriggerListener(cfg *LiConfig, serverTLS *tls.Config, reporter neIssue
 		go srv.WatchTaskFaults(x1Reporter, taskFaultInterval, taskFaultStop)
 	}
 
-	return tasks, nil
+	return nil
 }
 
 // taskFaultInterval is how often the task-fault watcher samples, and taskFaultStop ends

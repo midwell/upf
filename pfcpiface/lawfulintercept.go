@@ -278,7 +278,17 @@ func startLIShipper(cfg *LiConfig, client pb.BESSControlClient, u *upf) error {
 	// still be tasked and can still be asked how it is — which is a reportable state
 	// a triggering function can act on. One that abandoned its own initialisation is
 	// in no state at all, and is indistinguishable from an element nobody tasked.
-	tasks, err := startTriggerListener(cfg, mat.ServerTLS(), issueReporter, enabler, s.ids,
+	//
+	// The store and the watcher are the shipper's before the interface is bound, because the
+	// interface serves from that moment: a request answered first would read them while they
+	// were still being assigned. The watcher starts only once the bind has succeeded, so a
+	// failed start leaves nothing running.
+	s.tasks = store.New()
+	if reporter != nil {
+		s.watcher = x1.NewDestinationWatcher(s.destinationHealth, reporter, 0)
+	}
+
+	err = startTriggerListener(cfg, s.tasks, mat.ServerTLS(), issueReporter, enabler, s.ids,
 		s.reclaimUnreferencedSenders, s.addressUnreachable, s.faultProbes()...)
 	if err != nil {
 		// The enabler was started above and owns a worker goroutine. A partial
@@ -298,7 +308,6 @@ func startLIShipper(cfg *LiConfig, client pb.BESSControlClient, u *upf) error {
 
 		return err
 	}
-	s.tasks = tasks
 
 	// One owner for both edges of a destination's reachability: that it failed, and
 	// that it recovered. If the delivery and keepalive paths reported the first,
@@ -308,8 +317,7 @@ func startLIShipper(cfg *LiConfig, client pb.BESSControlClient, u *upf) error {
 	//
 	// Before the delivery workers start, so a fault seen by the first copy shipped
 	// has somewhere to go.
-	if reporter != nil {
-		s.watcher = x1.NewDestinationWatcher(s.destinationHealth, reporter, 0)
+	if s.watcher != nil {
 		go s.watcher.Watch(nil)
 	}
 

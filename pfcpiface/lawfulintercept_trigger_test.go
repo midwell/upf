@@ -172,7 +172,8 @@ func TestTriggerListenerAcceptsCCTFTasking(t *testing.T) {
 		X1Listen: freeLocalAddr(t),
 	}
 
-	tasks, err := startTriggerListener(cfg, upfMat.ServerTLS(), nil, nil, x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil, nil)
+	tasks := store.New()
+	err = startTriggerListener(cfg, tasks, upfMat.ServerTLS(), nil, nil, x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil, nil)
 	if err != nil {
 		t.Fatalf("startTriggerListener: %v", err)
 	}
@@ -269,7 +270,8 @@ func TestTriggerListenerRejectsForeignTasker(t *testing.T) {
 
 	cfg := &LiConfig{NEID: testNEID, TFID: testTFID, X1Listen: freeLocalAddr(t)}
 
-	tasks, err := startTriggerListener(cfg, upfMat.ServerTLS(), nil, nil, x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil, nil)
+	tasks := store.New()
+	err = startTriggerListener(cfg, tasks, upfMat.ServerTLS(), nil, nil, x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil, nil)
 	if err != nil {
 		t.Fatalf("startTriggerListener: %v", err)
 	}
@@ -333,7 +335,7 @@ func TestTriggerListenerBindFailureIsReported(t *testing.T) {
 	rec := &recordingReporter{}
 	cfg := &LiConfig{NEID: testNEID, TFID: testTFID, X1Listen: busy.Addr().String()}
 
-	if _, err := startTriggerListener(cfg, upfMat.ServerTLS(), rec, nil, x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil, nil); err == nil {
+	if err := startTriggerListener(cfg, store.New(), upfMat.ServerTLS(), rec, nil, x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil, nil); err == nil {
 		t.Fatal("startTriggerListener reported success on a port it could not bind")
 	}
 
@@ -613,7 +615,8 @@ func keepaliveTaskedReportingTo(t *testing.T, seid uint64, admf *recordingADMF) 
 		KeepaliveTimeout: "1s", KeepaliveTimeP1: "1s",
 	}
 
-	tasks, err := startTriggerListener(cfg, upfMat.ServerTLS(), admf.reporter(), nil, x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil, nil)
+	tasks := store.New()
+	err = startTriggerListener(cfg, tasks, upfMat.ServerTLS(), admf.reporter(), nil, x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil, nil)
 	if err != nil {
 		t.Fatalf("startTriggerListener: %v", err)
 	}
@@ -728,7 +731,8 @@ func TestTheStopReportFollowsTheStop(t *testing.T) {
 		NEID: testNEID, TFID: testTFID, X1Listen: freeLocalAddr(t),
 		KeepaliveTimeout: "1s", KeepaliveTimeP1: "1s",
 	}
-	tasks, err := startTriggerListener(cfg, upfMat.ServerTLS(), admf.reporter(),
+	tasks := store.New()
+	err = startTriggerListener(cfg, tasks, upfMat.ServerTLS(), admf.reporter(),
 		enabler, x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil, nil)
 	if err != nil {
 		t.Fatalf("startTriggerListener: %v", err)
@@ -864,7 +868,7 @@ func TestTriggerKeepaliveMustBeValid(t *testing.T) {
 	// Nothing may be left listening when the timer is rejected.
 	addr := freeLocalAddr(t)
 	cfg := &LiConfig{NEID: testNEID, TFID: testTFID, X1Listen: addr, KeepaliveTimeout: testUnparseable}
-	if _, err := startTriggerListener(cfg, &tls.Config{}, nil, nil, x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil, nil); err == nil {
+	if err := startTriggerListener(cfg, store.New(), &tls.Config{}, nil, nil, x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil, nil); err == nil {
 		t.Fatal("startTriggerListener accepted an invalid keepalive_timeout")
 	}
 	var lc net.ListenConfig
@@ -900,7 +904,8 @@ func TestOrdinaryWithdrawalIsNotReportedAsAPurge(t *testing.T) {
 	// withdrawal it was asked for.
 	cfg := &LiConfig{NEID: testNEID, TFID: testTFID, X1Listen: freeLocalAddr(t)}
 
-	tasks, err := startTriggerListener(cfg, upfMat.ServerTLS(), admf.reporter(), nil, x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil, nil)
+	tasks := store.New()
+	err = startTriggerListener(cfg, tasks, upfMat.ServerTLS(), admf.reporter(), nil, x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil, nil)
 	if err != nil {
 		t.Fatalf("startTriggerListener: %v", err)
 	}
@@ -977,7 +982,7 @@ func TestNumberingIsReleasedOnEveryKindOfRemoval(t *testing.T) {
 
 	ids := x2x3.NewIdentity(testNEID, upfInterceptionPoint)
 	cfg := &LiConfig{NEID: testNEID, TFID: testTFID, X1Listen: freeLocalAddr(t)}
-	if _, startErr := startTriggerListener(cfg, upfMat.ServerTLS(), &recordingReporter{}, nil, ids, nil, nil); startErr != nil {
+	if startErr := startTriggerListener(cfg, store.New(), upfMat.ServerTLS(), &recordingReporter{}, nil, ids, nil, nil); startErr != nil {
 		t.Fatalf("startTriggerListener: %v", startErr)
 	}
 
@@ -1109,7 +1114,7 @@ func TestEndingOneSessionDoesNotRenumberAnother(t *testing.T) {
 
 	ids := x2x3.NewIdentity(testNEID, upfInterceptionPoint)
 	cfg := &LiConfig{NEID: testNEID, TFID: testTFID, X1Listen: freeLocalAddr(t)}
-	if _, err := startTriggerListener(cfg, upfMat.ServerTLS(), &recordingReporter{}, nil, ids, nil, nil); err != nil {
+	if err := startTriggerListener(cfg, store.New(), upfMat.ServerTLS(), &recordingReporter{}, nil, ids, nil, nil); err != nil {
 		t.Fatalf("startTriggerListener: %v", err)
 	}
 	req := x1.NewRequester("https://"+cfg.X1Listen, testTFID, testNEID, tfMat.ClientTLS())
@@ -1208,7 +1213,7 @@ func TestARelabelReleasesTheSupersededLabelsContextOnly(t *testing.T) {
 
 	ids := x2x3.NewIdentity(testNEID, upfInterceptionPoint)
 	cfg := &LiConfig{NEID: testNEID, TFID: testTFID, X1Listen: freeLocalAddr(t)}
-	if _, err := startTriggerListener(cfg, upfMat.ServerTLS(), &recordingReporter{}, nil, ids, nil, nil); err != nil {
+	if err := startTriggerListener(cfg, store.New(), upfMat.ServerTLS(), &recordingReporter{}, nil, ids, nil, nil); err != nil {
 		t.Fatalf("startTriggerListener: %v", err)
 	}
 	req := x1.NewRequester("https://"+cfg.X1Listen, testTFID, testNEID, tfMat.ClientTLS())

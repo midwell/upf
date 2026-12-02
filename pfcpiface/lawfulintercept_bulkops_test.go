@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/omec-project/util/li/mtls"
+	"github.com/omec-project/util/li/store"
 	"github.com/omec-project/util/li/x1"
 	"github.com/omec-project/util/li/x2x3"
 )
@@ -63,7 +64,8 @@ func TestBulkDeactivationFollowsConfiguration(t *testing.T) {
 				DeactivateAllTasks: c.configured,
 			}
 
-			tasks, err := startTriggerListener(cfg, upfMat.ServerTLS(), nil, nil, x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil, nil)
+			tasks := store.New()
+			err = startTriggerListener(cfg, tasks, upfMat.ServerTLS(), nil, nil, x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil, nil)
 			if err != nil {
 				t.Fatalf("startTriggerListener: %v", err)
 			}
@@ -157,7 +159,7 @@ func TestBulkRemovalFollowsConfiguration(t *testing.T) {
 				RemoveAllDestinations: c.configured,
 			}
 
-			if _, err := startTriggerListener(cfg, upfMat.ServerTLS(), nil, nil, x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil, nil); err != nil {
+			if err := startTriggerListener(cfg, store.New(), upfMat.ServerTLS(), nil, nil, x2x3.NewIdentity(testNEID, upfInterceptionPoint), nil, nil); err != nil {
 				t.Fatalf("startTriggerListener: %v", err)
 			}
 
