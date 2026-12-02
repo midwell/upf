@@ -43,7 +43,9 @@ func TestARefusedModificationIsRewrittenByTheNextPass(t *testing.T) {
 	f.e.applyTasking(&modified, &updated)
 
 	// This is the whole of what the handler does on the refused branch: it returns before
-	// PutSession, so sessionProgrammed never runs.
+	// PutSession, so sessionProgrammed never runs. It does so under the session's stripe,
+	// which keeps the pass farsAttempted asks for from writing until the handler returns.
+	unlock := f.e.lockSession(100)
 	f.e.farsAttempted(100, updated.fars)
 
 	// Not fatal: the record is the mechanism, the rewrite below is the harm. Failing here
@@ -54,8 +56,9 @@ func TestARefusedModificationIsRewrittenByTheNextPass(t *testing.T) {
 			value, held)
 	}
 
-	// A later pass runs — a session event, a tasking change, anything.
-	f.e.request()
+	// The handler returns, and the pass farsAttempted asked for runs. Nothing else asks for
+	// one here, so a farsAttempted that only recorded leaves the rules unwritten.
+	unlock()
 	f.settle(t)
 
 	if !f.duplicates(t, 100, 1) {
@@ -202,9 +205,14 @@ func TestAnUnconfirmedWriteWithoutDuplicationIsNotReported(t *testing.T) {
 // with nothing able to stop it.
 func TestAnUnconfirmedWriteStillJoinsTheEverDuplicatedSet(t *testing.T) {
 	f := newEnablerFixture(t)
+	// A stored session, as on the modification path: the pass farsAttempted asks for keeps
+	// only the entries of sessions that exist.
+	f.putSession(t, unmarkedSession(105, "10.250.0.14"))
+	f.settle(t)
 
 	_, everBefore := f.recordSizes()
 	f.e.farsAttempted(105, []far{{farID: 1, fseID: 105, liDuplicate: true}})
+	f.settle(t)
 	_, everAfter := f.recordSizes()
 
 	if everAfter != everBefore+1 {
@@ -247,7 +255,10 @@ func TestAnUnconfirmedWriteIsVisibleToAnInterrogation(t *testing.T) {
 	f.settle(t)
 
 	// The refused branch: recorded as attempted, so the record no longer claims the rules
-	// are duplicating.
+	// are duplicating. Under the session's stripe, as in the handler, so the pass
+	// farsAttempted asks for cannot rewrite the rules before the interrogation.
+	unlock := f.e.lockSession(107)
+	defer unlock()
 	f.e.farsAttempted(107, []far{{farID: 1, fseID: 107, liDuplicate: true}})
 
 	faults := f.e.taskFaults("W1")

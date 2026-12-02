@@ -457,6 +457,10 @@ func TestARefusedEstablishmentWhoseRollbackDidNotFinishIsRecorded(t *testing.T) 
 		t.Fatal("the refused establishment was reported as succeeding")
 	}
 
+	// The refusal asks for a pass, which the datapath refuses too and reports from the
+	// enabler's worker; read nothing it writes until it has finished.
+	settleEnabler(t, e)
+
 	stored := pConn.store.GetAllSessions()
 	if len(stored) != 1 {
 		t.Fatalf("the handler holds %d sessions, want the one whose rollback did not finish; "+

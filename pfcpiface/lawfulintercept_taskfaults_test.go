@@ -258,7 +258,10 @@ func TestAnOverlapAndARefusalAreBothAnswered(t *testing.T) {
 	f.settle(t)
 
 	// The session's rules were written and the write not confirmed, so the record no longer
-	// claims they are duplicating.
+	// claims they are duplicating. Under the session's stripe, as in the handler, so the pass
+	// farsAttempted asks for cannot rewrite the rules before the interrogation.
+	unlock := f.e.lockSession(100)
+	defer unlock()
 	f.e.farsAttempted(100, []far{{farID: 1, fseID: 100, liDuplicate: true}})
 
 	got := f.e.taskFaults("W-b")
