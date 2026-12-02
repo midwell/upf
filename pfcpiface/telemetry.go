@@ -189,8 +189,9 @@ func (col PfcpNodeCollector) Collect(ch chan<- prometheus.Metric) {
 }
 
 // datapathWriteDuration measures how long a batch of rule writes takes to be
-// confirmed by the datapath, from the start of the batch's RPC deadline, before its
-// rules are dispatched, to the join. The join's own one-second wait starts after
+// answered -- every write in it reporting an outcome, a refused or uncertain one
+// included -- from the start of the batch's RPC deadline, before its rules are
+// dispatched, to the join. The join's own one-second wait starts after
 // dispatch, so a batch that times out there reads above the deadline by its
 // dispatch time.
 //
@@ -204,7 +205,7 @@ func (col PfcpNodeCollector) Collect(ch chan<- prometheus.Metric) {
 // general metric may.
 var datapathWriteDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 	Name: "upf_datapath_write_duration_seconds",
-	Help: "Time for a batch of datapath rule writes to be confirmed, by PFCP procedure",
+	Help: "Time for a batch of datapath rule writes to be answered, by PFCP procedure",
 	// Resolved around the 1s batch deadline rather than spread evenly: what is
 	// wanted is how close the tail comes to it, so the buckets crowd the top end.
 	Buckets: []float64{1e-4, 1e-3, 5e-3, 1e-2, 5e-2, 1e-1, 0.25, 0.5, 0.75, 0.9, 1.0, 2.0},

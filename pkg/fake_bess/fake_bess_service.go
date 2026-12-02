@@ -499,7 +499,15 @@ func (w *wildcardModule) HandleRequest(cmd string, arg *anypb.Any) (err error) {
 			}
 		}
 		if idx == -1 {
-			// WildcardMatch answers a rule it does not hold with ENOENT in the response.
+			// WildcardMatch's answer for a rule it does not hold depends on where the rule
+			// would be (CommandDelete, wildcard_match.cc). A rule an index set takes -- in
+			// up4.bess, a PDR that pins the UE address -- is answered ENOENT. Any other is
+			// looked for in the mask tables, which answer ENOENT only when no table has the
+			// rule's mask: with the mask present and the key absent, DelEntry's false
+			// converts to 0 and the delete succeeds. This fake keeps no tables or index
+			// sets, so it answers ENOENT for every rule it does not hold. The agent takes
+			// both answers to a delete as success (bess.go, errnoNoEntry), so nothing it
+			// does depends on which one it gets.
 			return &moduleRefusal{code: errnoNoEntry, msg: "failed to delete a rule"}
 		} else {
 			log.Debugf(msgDeletedEntry, w.entries[idx])
