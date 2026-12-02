@@ -47,6 +47,9 @@ type liRefusingDP struct {
 	duplicating map[uint32]bool
 	// everDuplicating is every FAR a write asked to duplicate, kept through deletions.
 	everDuplicating map[uint32]bool
+	// turnedOff is every FAR a write took from duplicating to not duplicating, so a test can
+	// show the rollback turned a copy off even after a later pass turned it back on.
+	turnedOff map[uint32]bool
 }
 
 // sharedMetrics builds the collector once for the whole package.
@@ -60,7 +63,11 @@ var sharedMetrics = sync.OnceValues(func() (*metrics.Service, error) {
 })
 
 func newRefusingDP() *liRefusingDP {
-	return &liRefusingDP{duplicating: make(map[uint32]bool), everDuplicating: make(map[uint32]bool)}
+	return &liRefusingDP{
+		duplicating:     make(map[uint32]bool),
+		everDuplicating: make(map[uint32]bool),
+		turnedOff:       make(map[uint32]bool),
+	}
 }
 
 func (d *liRefusingDP) SendMsgToUPF(method upfMsgType, all, updated PacketForwardingRules) uint8 {
@@ -78,6 +85,10 @@ func (d *liRefusingDP) SendMsgToUPF(method upfMsgType, all, updated PacketForwar
 		if method == upfMsgTypeDel {
 			delete(d.duplicating, f.farID)
 			continue
+		}
+
+		if d.duplicating[f.farID] && !f.liDuplicate {
+			d.turnedOff[f.farID] = true
 		}
 
 		d.duplicating[f.farID] = f.liDuplicate
@@ -109,6 +120,18 @@ func (d *liRefusingDP) SendMsgToUPFWithCompletion(
 	}
 
 	return cause, !d.unconfirmed
+}
+
+// settleEnabler waits until every re-derivation anyone asked for has run, without asking for one:
+// a test that requested a pass itself would pass whether or not the path under test asks.
+func settleEnabler(t *testing.T, e *ccEnabler) {
+	t.Helper()
+
+	e.mu.Lock()
+	gen := e.requested
+	e.mu.Unlock()
+
+	e.await(gen)
 }
 
 // sawDuplicating reports whether the last write of a FAR asked the datapath to duplicate it, or,
@@ -956,18 +979,32 @@ func TestARefusedDeletionStageDoesNotClaimTheRolledBackDuplication(t *testing.T)
 		t.Fatal("a modification whose deletion stage was refused was reported as succeeding")
 	}
 
+	// The record itself cannot be asserted on here: the handler asks for a pass, and the pass
+	// rewrites it as soon as the handler releases the session. What the record decides is
+	// whether that pass pushes, so the datapath once the element has settled is the answer.
+	settleEnabler(t, e)
+	assertRewrittenAfterRollback(t, dp, 1)
+}
+
+// assertRewrittenAfterRollback checks that a rollback turned a FAR's duplication off and that the
+// element, settled, has turned it back on. Either defect leaves it off: a record claiming the
+// duplication the rollback undid agrees with the tasking, so the pass skips the FAR, and a
+// refused branch that asks for no pass leaves the rollback standing until an unrelated event.
+func assertRewrittenAfterRollback(t *testing.T, dp *liRefusingDP, farID uint32) {
+	t.Helper()
+
 	dp.mu.Lock()
-	restored := !dp.duplicating[1]
+	turnedOff, duplicating := dp.turnedOff[farID], dp.duplicating[farID]
 	dp.mu.Unlock()
 
-	if !restored {
-		t.Fatal("the rollback did not restore FAR 1 to the session's own, non-duplicating " +
-			"version, so this test is not exercising the state it is about")
+	if !turnedOff {
+		t.Fatalf("the rollback did not turn FAR %d's duplication off, so this test is not "+
+			"exercising the state it is about", farID)
 	}
 
-	if duplicating, _ := programmedFor(e, seid, 1); duplicating {
-		t.Error("the record claims FAR 1 is duplicating after the rollback turned it off: the " +
-			"claim agrees with the tasking, so no later re-derivation pushes it again")
+	if !duplicating {
+		t.Errorf("FAR %d is not duplicating after the rollback turned it off and the element "+
+			"settled: the warrant produces nothing until an unrelated event starts a pass", farID)
 	}
 }
 
@@ -1022,19 +1059,68 @@ func TestARefusedRemovalAfterThePushDoesNotClaimTheRolledBackDuplication(t *test
 		t.Fatal("a modification removing a FAR the session does not hold was reported as succeeding")
 	}
 
+	// See TestARefusedDeletionStageDoesNotClaimTheRolledBackDuplication for why the datapath,
+	// not the record, is asserted on.
+	settleEnabler(t, e)
+
 	for _, id := range []uint32{1, 2} {
-		dp.mu.Lock()
-		restored := !dp.duplicating[id]
-		dp.mu.Unlock()
-
-		if !restored {
-			t.Fatalf("the rollback did not restore FAR %d to the session's own, non-duplicating "+
-				"version, so this test is not exercising the state it is about", id)
-		}
-
-		if duplicating, _ := programmedFor(e, seid, id); duplicating {
-			t.Errorf("the record claims FAR %d is duplicating after the rollback turned it off: the "+
-				"claim agrees with the tasking, so no later re-derivation pushes it again", id)
-		}
+		assertRewrittenAfterRollback(t, dp, id)
 	}
+}
+
+// TestARefusedModificationAsksForThePassThatUndoesItsRollback drives a modification the datapath
+// refuses, for a session whose warrant arrived after the UE attached, and asks for no pass itself.
+//
+// The interception was turned on by a pass, which writes the record and not the session store, so
+// the rollback that follows the refusal restores rules that do not duplicate. The handler records
+// the FARs as attempted, which makes the record disagree with the tasking -- but a record is only a
+// remedy once a pass reads it, and the handler returns before PutSession, so the request
+// sessionProgrammed makes never happens. Unless the refused branch asks, the warrant produces
+// nothing until a tasking change or another session event comes along, and nothing reports it.
+func TestARefusedModificationAsksForThePassThatUndoesItsRollback(t *testing.T) {
+	pConn, dp, e, _ := rejectionConn(t)
+
+	const (
+		seid = 405
+		ue   = "10.250.0.17"
+	)
+
+	if err := pConn.store.PutSession(liStoredSession(seid, ue)); err != nil {
+		t.Fatal(err)
+	}
+
+	if !e.tasks.Activate(types.InterceptTask{
+		XID:      testXIDSecondary,
+		Products: []types.ProductType{types.ProductCC},
+		Targets:  []types.TargetIdentifier{ueAddr(ue)},
+	}) {
+		t.Fatal("Activate failed")
+	}
+
+	e.retaskAndWait()
+
+	if !dp.sawDuplicating(1) {
+		t.Fatal("the tasking pass did not turn duplication on, so this test is not exercising " +
+			"the state it is about")
+	}
+
+	// Every batch is refused from here, after it is applied, as GRPCJoin's first failure is:
+	// the write, the rollback that restores the stored rules, and the pass.
+	dp.mu.Lock()
+	dp.refuse = true
+	dp.mu.Unlock()
+
+	if _, err := pConn.handleSessionModificationRequest(
+		message.NewSessionModificationRequest(0, 0, seid, 1, 0,
+			ie.NewUpdateFAR(
+				ie.NewFARID(1),
+				ie.NewApplyAction(ActionForward),
+				ie.NewUpdateForwardingParameters(ie.NewDestinationInterface(ie.DstInterfaceCore)),
+			),
+		)); err == nil {
+		t.Fatal("the refused modification was reported as succeeding")
+	}
+
+	settleEnabler(t, e)
+	assertRewrittenAfterRollback(t, dp, 2)
 }

@@ -946,9 +946,27 @@ func (e *ccEnabler) mayBeDuplicating(seid uint64, fars []far) bool {
 // everDuplicated is still set from what was *intended*, so the over-collection direction is
 // untouched: a rule this element tried to turn on is never trusted-to-be-off again, which
 // is exactly the case where the datapath may have applied the write after all.
+//
+// **And it asks for that re-derivation itself** where one of the FARs carries duplication or
+// ever did (mayBeDuplicating), so an untasked session's refusal costs no pass. A record that
+// disagrees with the tasking is only a remedy once a pass reads it, and nothing else on a
+// refused branch asks for one: the handler returns before PutSession, so sessionProgrammed
+// never runs. The rollback that follows a refused modification restores the stored rules, and
+// a warrant activated after the UE attached is not in them, so without a request here the
+// interception stays off until an unrelated tasking change or session event happens to start
+// a pass. The pass waits for the session's stripe, so it reads what the handler left, not
+// what it was in the middle of.
 func (e *ccEnabler) farsAttempted(seid uint64, fars []far) {
+	if e == nil || len(fars) == 0 {
+		return
+	}
+
 	e.recordFARs(seid, fars, false)
 	e.reportUnconfirmedDuplication(fars)
+
+	if e.mayBeDuplicating(seid, fars) {
+		e.request()
+	}
 }
 
 // reportUnconfirmedDuplication tells the provisioning function that rules for a task this
