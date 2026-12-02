@@ -327,7 +327,7 @@ func (pConn *PFCPConn) executeShutdown() {
 		// address, and once the session is forgotten nothing names them. So the address
 		// is released only once a removal of its rules has finished; the sessions whose
 		// removal did not are retried together below.
-		cause, finished, confirmed := pConn.upf.sendRemoval(sess.PacketForwardingRules)
+		cause, finished, _ := pConn.upf.sendRemoval(sess.rulesToRemove())
 
 		// The datapath's answer, consulted rather than discarded. This path deletes every
 		// session of an association at once, so it storms the datapath with one batch per
@@ -342,15 +342,10 @@ func (pConn *PFCPConn) executeShutdown() {
 			pConn.upf.ccEnabler.abandonedDuplication(sess.localSEID, sess.fars, "an association teardown")
 		}
 
-		// Lawful Interception: a removal that finished with a FAR delete the datapath did not
-		// answer is retried with the unfinished ones when that FAR may be duplicating. The
-		// batch is answered accepted and finished, so without this the session would be
-		// forgotten here with nothing left that could stop the copies. Only then, so that a
-		// UPF without LI tears down exactly as before.
-		retryUnconfirmed := finished && cause != ie.CauseRequestRejected && !confirmed &&
-			pConn.upf.ccEnabler.removalMayLeaveDuplication(sess.localSEID, sess.fars)
-
-		if !finished || retryUnconfirmed {
+		// Lawful Interception: a FAR delete the datapath did not answer leaves the removal
+		// unfinished, so it is retried below with the rest, and a duplication rule it may have
+		// left is reported there if the retry cannot confirm it gone either.
+		if !finished {
 			unfinished = append(unfinished, sess)
 
 			unlockSession()
@@ -385,8 +380,8 @@ func (pConn *PFCPConn) executeShutdown() {
 }
 
 // retryUnfinishedRemovals makes one more attempt at removing the rules of the sessions
-// whose removal ran out of time at teardown, and of those whose FAR delete for a rule that
-// may be duplicating was not answered. Each session is retried in a batch of its
+// whose removal did not finish at teardown: it ran out of time, or a delete in it was not
+// answered. Each session is retried in a batch of its
 // own and all of them at once, so the retry adds one batch's timeout to the teardown
 // rather than one per session, and a session whose rules drained is not held back by
 // another's that did not. A rule the late removal already took out is answered ENOENT,
@@ -427,7 +422,7 @@ func (pConn *PFCPConn) retryUnfinishedRemovals(sessions []PFCPSession) {
 		go func() {
 			defer wg.Done()
 
-			causes[i], finished[i], confirmed[i] = pConn.upf.sendRemoval(s.PacketForwardingRules)
+			causes[i], finished[i], confirmed[i] = pConn.upf.sendRemoval(s.rulesToRemove())
 		}()
 	}
 
@@ -440,8 +435,8 @@ func (pConn *PFCPConn) retryUnfinishedRemovals(sessions []PFCPSession) {
 		// once the session is forgotten nothing can stop the copies. So is one the datapath
 		// has not confirmed twice, for the same reason -- a batch that did not finish, whose
 		// rules are as likely to have survived as its address is to be matched, which is why
-		// that address is held below, or a FAR delete whose RPC did not complete. Both before
-		// RemoveSession, which drops the record the reports read.
+		// that address is held below. Both before RemoveSession, which drops the record the
+		// reports read.
 		switch {
 		case causes[i] == ie.CauseRequestRejected:
 			pConn.upf.ccEnabler.abandonedDuplication(s.localSEID, s.fars, "an association teardown")

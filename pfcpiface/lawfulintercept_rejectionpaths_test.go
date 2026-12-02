@@ -33,10 +33,10 @@ type liRefusingDP struct {
 	// refuseDelete refuses only deletion batches, so a modification's write can be
 	// accepted and its deletion stage refused -- the branch the modification handler's rollback runs on.
 	refuseDelete bool
-	// unconfirmed models the third answer: the datapath applied nothing it refused, but
-	// could not say whether it applied what it accepted. Every other fake here is
-	// all-or-nothing, which is why none of them can reach the state an RPC that did not
-	// complete produces.
+	// unconfirmed models the third answer for an add or a modification: the datapath refused
+	// nothing, but could not say whether it applied what it accepted, so the batch is accepted
+	// and does not finish, as one with an RPC that did not complete does. Every other fake here
+	// is all-or-nothing, which is why none of them can reach that state.
 	unconfirmed bool
 	// unfinishedDelete makes every deletion batch report that it did not finish, as one that
 	// ran out of time does: the answer on which the establishment rollback stores the session.
@@ -95,7 +95,7 @@ func (d *liRefusingDP) SendMsgToUPF(method upfMsgType, all, updated PacketForwar
 
 // SendMsgToUPFWithCompletion routes through SendMsgToUPF: the embedded fakeDP's version would
 // not reach the override above, because embedding does not dispatch. Every batch finished
-// unless unfinishedDelete says a deletion did not.
+// unless unfinishedDelete says a deletion did not, or unconfirmed an add or modification.
 func (d *liRefusingDP) SendMsgToUPFWithCompletion(
 	method upfMsgType, all, updated PacketForwardingRules,
 ) (uint8, bool) {
@@ -104,20 +104,11 @@ func (d *liRefusingDP) SendMsgToUPFWithCompletion(
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	return cause, !d.unfinishedDelete || method != upfMsgTypeDel
-}
+	if method == upfMsgTypeDel {
+		return cause, !d.unfinishedDelete
+	}
 
-// sendMsgToUPFConfirmed makes this fake a confirmingDatapath, so a test can drive the
-// accepted-but-unconfirmed branch through the real handlers.
-func (d *liRefusingDP) sendMsgToUPFConfirmed(
-	method upfMsgType, all, updated PacketForwardingRules,
-) (uint8, bool) {
-	cause := d.SendMsgToUPF(method, all, updated)
-
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	return cause, cause == ie.CauseRequestAccepted && !d.unconfirmed
+	return cause, !d.unconfirmed
 }
 
 // sawDuplicating reports whether the last write of a FAR asked the datapath to duplicate it, or,
@@ -179,7 +170,9 @@ func rejectionConnDescribed(t *testing.T) (*PFCPConn, *liRefusingDP, *ccEnabler,
 	// recorded as duplicating a write the datapath never acknowledged, whenever it ran after
 	// the handler's own record.
 	e := newCCEnabler(tasks, func(all, updated PacketForwardingRules) (uint8, bool) {
-		return dp.sendMsgToUPFConfirmed(upfMsgTypeMod, all, updated)
+		cause, finished := dp.SendMsgToUPFWithCompletion(upfMsgTypeMod, all, updated)
+
+		return cause, writeConfirmed(cause, finished)
 	}, func(issueType, description string) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -867,7 +860,7 @@ func TestTaskFaultsDoesNotWalkEverySessionPerRequest(t *testing.T) {
 // confirmation on rather than its cause.
 //
 // The datapath accepts the batch and cannot say whether it applied it -- an RPC that did
-// not complete, which SendMsgToUPF answers as accepted on purpose. If the handler recorded
+// not complete, which SendMsgToUPF answers as accepted on purpose and which does not finish. If the handler recorded
 // that as programmed, the FAR would match the tasking on every later pass, drop out of the
 // difference, and never be pushed again: an accepted warrant producing nothing, with this
 // element's own record concealing it. ETSI TS 103 221-1 clause 5.3 puts the obligation the

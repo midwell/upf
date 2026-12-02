@@ -251,10 +251,14 @@ func parsePDRCriterion(value string) (*pdr, error) {
 	// A pool of its own, so parsing a criterion cannot take an address from the one
 	// real sessions are served from. Nothing is expected to be allocated: a criterion
 	// asking the UPF to allocate an address is rejected below.
-	pool, err := NewIPPool(criterionScratchPool)
+	pool, err := NewIPPools([]UEIPPoolInfo{{Dnn: "li-criterion", Pool: criterionScratchPool}})
 	if err != nil {
 		return nil, fmt.Errorf("li: %w", err)
 	}
+
+	// Whatever Network Instance the criterion names, so that it reaches the refusal below
+	// rather than being refused for naming no pool.
+	pool.anyNetworkInstance = true
 
 	var rule pdr
 	if err := rule.parsePDR(parsed, 0, map[string]appPFD{}, pool); err != nil {

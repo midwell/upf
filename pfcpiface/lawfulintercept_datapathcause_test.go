@@ -72,7 +72,8 @@ func TestAnUnconfirmedDatapathWriteIsNotCountedAsProgrammed(t *testing.T) {
 
 	rules := PacketForwardingRules{fars: []far{{farID: 1, fseID: 0x2632898145f4d191, applyAction: ActionForward}}}
 
-	cause, confirmed := b.sendMsgToUPFConfirmed(upfMsgTypeMod, PacketForwardingRules{}, rules)
+	cause, finished := b.SendMsgToUPFWithCompletion(upfMsgTypeMod, PacketForwardingRules{}, rules)
+	confirmed := writeConfirmed(cause, finished)
 
 	if cause != ie.CauseRequestAccepted {
 		t.Errorf("SendMsgToUPF returned cause %d for a write whose RPC did not complete, want %d "+
@@ -89,22 +90,22 @@ func TestAnUnconfirmedDatapathWriteIsNotCountedAsProgrammed(t *testing.T) {
 }
 
 // TestAnUnansweredFARDeleteIsNotConfirmed is the removal's half of the same property: a FAR delete
-// whose RPC did not complete leaves the batch accepted and finished, which is what lets a caller
-// forget the session, and only the confirmation says the rule may still be duplicating.
+// whose RPC did not complete leaves the batch accepted but not finished, so no caller forgets the
+// session as if its duplication rule were gone.
 func TestAnUnansweredFARDeleteIsNotConfirmed(t *testing.T) {
 	b := bessWithNoDatapath(t)
 
 	rules := PacketForwardingRules{fars: []far{{farID: 1, fseID: 0x2632898145f4d191, applyAction: ActionForward}}}
 
-	cause, finished, confirmed := b.sendMsgToUPFRemoval(rules)
+	cause, finished := b.SendMsgToUPFWithCompletion(upfMsgTypeDel, rules, PacketForwardingRules{})
 
-	if cause != ie.CauseRequestAccepted || !finished {
-		t.Fatalf("precondition: the removal answered cause %d, finished %v; want an accepted, "+
-			"finished batch, the answer under which a caller forgets the session", cause, finished)
+	if cause != ie.CauseRequestAccepted {
+		t.Errorf("the removal answered cause %d, want %d (accepted): an unanswered delete is "+
+			"not a refusal", cause, ie.CauseRequestAccepted)
 	}
 
-	if confirmed {
-		t.Error("a FAR delete to a datapath that is not there was reported confirmed, so a " +
+	if finished || writeConfirmed(cause, finished) {
+		t.Error("a FAR delete to a datapath that is not there was reported finished, so a " +
 			"teardown or deletion forgets a session whose duplication rule may still be copying")
 	}
 }
@@ -150,7 +151,9 @@ func TestAnUnconfirmedDuplicationFARIsRetriedAndReported(t *testing.T) {
 	// the write was acknowledged. Not confirmedPush, which is for tests whose subject is the
 	// cause: here the cause is accepted and the confirmation is the whole point.
 	e := newCCEnabler(tasks, func(all, updated PacketForwardingRules) (uint8, bool) {
-		return b.sendMsgToUPFConfirmed(upfMsgTypeMod, all, updated)
+		cause, finished := b.SendMsgToUPFWithCompletion(upfMsgTypeMod, all, updated)
+
+		return cause, writeConfirmed(cause, finished)
 	}, func(issueType, _ string) {
 		reportedAt <- issueType
 	})
@@ -236,32 +239,29 @@ func TestAnUnconfirmedDuplicationFARIsRetriedAndReported(t *testing.T) {
 // TestAnUnconfirmedFARDoesNotChangeWhatTheJoinIsTold pins both halves of the split at the
 // level below, because they are separately revertible.
 //
-// addFAR must go on telling GRPCJoin the write succeeded -- that is the join's contract and
-// the reason an uncertain batch is not rejected -- while the batch separately records that
-// it could not be confirmed. A change that made the worker report failure instead would
-// pass the second assertion and break the first, which is precisely the regression this
-// guards.
+// addFAR must not tell GRPCJoin the write was refused -- an uncertain batch is not rejected --
+// while it does tell it the write was not answered, which is what keeps the batch from being
+// confirmed. A change that made the worker report a refusal instead would pass the second
+// assertion and break the first, which is precisely the regression this guards.
 func TestAnUnconfirmedFARDoesNotChangeWhatTheJoinIsTold(t *testing.T) {
 	b := bessWithNoDatapath(t)
 
-	ctx, batch := withBatchConfirmation(t.Context())
-
-	done := make(chan bool, 1)
-	b.addFAR(ctx, done, far{farID: 1, fseID: 1, applyAction: ActionForward})
+	done := make(chan rpcOutcome, 1)
+	b.addFAR(t.Context(), done, far{farID: 1, fseID: 1, applyAction: ActionForward})
 
 	select {
-	case ok := <-done:
-		if !ok {
-			t.Error("addFAR reported a failure to the join for an RPC that did not complete: " +
+	case outcome := <-done:
+		if outcome&rpcRefused != 0 {
+			t.Error("addFAR reported a refusal to the join for an RPC that did not complete: " +
 				"the batch is then rejected, and the establishment handler forgets a session " +
 				"whose rules the datapath may hold")
 		}
+
+		if outcome&rpcUncertain == 0 {
+			t.Error("the write was not reported as unanswered, so nothing downstream can tell " +
+				"it apart from one the datapath acknowledged")
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("addFAR signalled nothing")
-	}
-
-	if !batch.unconfirmed.Load() {
-		t.Error("the write was not recorded as unconfirmed, so nothing downstream can tell it " +
-			"apart from one the datapath acknowledged")
 	}
 }

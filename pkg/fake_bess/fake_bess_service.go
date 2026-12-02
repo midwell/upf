@@ -188,12 +188,25 @@ type fakeBessService struct {
 	mtx     sync.Mutex
 	// farValues is the number of values farLookup declares, as the pipeline would.
 	farValues int
+
+	// refusePdrAdd holds the PDR IDs whose next add the pdrLookup module declines.
+	refusePdrAdd map[uint32]bool
+	// pdrAdds is every PDR add the pdrLookup module took, in order.
+	pdrAdds []FakePdr
 }
+
+const (
+	// errnoNoEntry is ENOENT, what the real modules answer for a rule they do not hold.
+	errnoNoEntry = 2
+	// errnoNoSpace is ENOSPC, what the real modules answer for a table that is full.
+	errnoNoSpace = 28
+)
 
 func newFakeBESSService() *fakeBessService {
 	return &fakeBessService{
-		modules:   make(map[string]module),
-		farValues: farLookupValues,
+		modules:      make(map[string]module),
+		farValues:    farLookupValues,
+		refusePdrAdd: make(map[uint32]bool),
 	}
 }
 
@@ -208,6 +221,36 @@ type moduleRefusal struct {
 }
 
 func (r *moduleRefusal) Error() string { return r.msg }
+
+// refuseNextPdrAdd has the pdrLookup module decline the next add of the PDR.
+func (b *fakeBessService) refuseNextPdrAdd(pdrID uint32) {
+	b.mtx.Lock()
+	defer b.mtx.Unlock()
+
+	b.refusePdrAdd[pdrID] = true
+}
+
+// pdrAddHistory returns every PDR add the pdrLookup module took.
+func (b *fakeBessService) pdrAddHistory() []FakePdr {
+	b.mtx.Lock()
+	defer b.mtx.Unlock()
+
+	return append([]FakePdr(nil), b.pdrAdds...)
+}
+
+// pdrAdd is the PDR an add to the pdrLookup module carries, if the request is one.
+func pdrAdd(request *bess_pb.CommandRequest) (FakePdr, bool) {
+	if request.Name != pdrLookupModuleName || request.Cmd != addCmd {
+		return FakePdr{}, false
+	}
+
+	wc := &bess_pb.WildcardMatchCommandAddArg{}
+	if err := request.Arg.UnmarshalTo(wc); err != nil {
+		return FakePdr{}, false
+	}
+
+	return UnmarshalPdr(wc), true
+}
 
 // GetModuleState returns a snapshot of what a module has been programmed with, taken
 // under the lock the gRPC handlers write it under.
@@ -275,6 +318,19 @@ func (b *fakeBessService) ModuleCommand(ctx context.Context, request *bess_pb.Co
 	b.mtx.Lock()
 	defer b.mtx.Unlock()
 
+	pdr, isPdrAdd := pdrAdd(request)
+
+	// A refusal comes back the way the real modules give one: over a healthy RPC, in
+	// the response, and with the table left as it was.
+	if isPdrAdd && b.refusePdrAdd[pdr.PdrID] {
+		delete(b.refusePdrAdd, pdr.PdrID)
+
+		return &bess_pb.CommandResponse{Error: &bess_pb.Error{
+			Code:   errnoNoSpace,
+			Errmsg: fmt.Sprintf("refused the add of PDR %d", pdr.PdrID),
+		}}, nil
+	}
+
 	m := b.unsafeGetOrAddModule(request.Name)
 	if err := m.HandleRequest(request.Cmd, request.Arg); err != nil {
 		var refusal *moduleRefusal
@@ -283,6 +339,10 @@ func (b *fakeBessService) ModuleCommand(ctx context.Context, request *bess_pb.Co
 		}
 
 		return nil, err
+	}
+
+	if isPdrAdd {
+		b.pdrAdds = append(b.pdrAdds, pdr)
 	}
 
 	return &bess_pb.CommandResponse{}, nil
@@ -440,7 +500,7 @@ func (w *wildcardModule) HandleRequest(cmd string, arg *anypb.Any) (err error) {
 		}
 		if idx == -1 {
 			// WildcardMatch answers a rule it does not hold with ENOENT in the response.
-			return &moduleRefusal{code: int32(syscall.ENOENT), msg: "failed to delete a rule"}
+			return &moduleRefusal{code: errnoNoEntry, msg: "failed to delete a rule"}
 		} else {
 			log.Debugf(msgDeletedEntry, w.entries[idx])
 			w.entries = append(w.entries[:idx], w.entries[idx+1:]...)
@@ -534,7 +594,7 @@ func (e *exactMatchModule) HandleRequest(cmd string, arg *anypb.Any) (err error)
 		}
 		if idx == -1 {
 			// ExactMatch answers a rule it does not hold with ENOENT in the response.
-			return &moduleRefusal{code: int32(syscall.ENOENT), msg: "rule doesn't exist"}
+			return &moduleRefusal{code: errnoNoEntry, msg: "rule doesn't exist"}
 		} else {
 			log.Debugf(msgDeletedEntry, e.entries[idx])
 			e.entries = append(e.entries[:idx], e.entries[idx+1:]...)

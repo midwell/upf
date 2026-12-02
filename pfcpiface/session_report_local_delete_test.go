@@ -47,7 +47,7 @@ func TestTheLocalDeleteKeepsWhatTheDatapathStillHolds(t *testing.T) {
 			pConn := &PFCPConn{
 				store:          NewInMemoryStore(),
 				nodeID:         nodeID{remote: "1.1.1.1", local: "2.2.2.2", localIE: ie.NewNodeID("2.2.2.2", "", "")},
-				upf:            &upf{datapath: dp, ippool: pool},
+				upf:            &upf{datapath: dp, ippool: singlePool(pool)},
 				InstrumentPFCP: svc,
 			}
 			sess := liStoredSession(seid, "10.250.0.14")

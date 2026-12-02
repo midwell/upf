@@ -19,7 +19,7 @@ func TestGRPCJoinWaitsForEveryCallBeforeReturning(t *testing.T) {
 
 	const calls = 4
 
-	done := make(chan bool)
+	done := make(chan rpcOutcome)
 
 	var reported atomic.Int32
 
@@ -28,18 +28,18 @@ func TestGRPCJoinWaitsForEveryCallBeforeReturning(t *testing.T) {
 	// nobody will read again, and returns while their writes are still in flight.
 	go func() {
 		reported.Add(1)
-		done <- false
+		done <- rpcRefused
 	}()
 
 	for i := 1; i < calls; i++ {
 		go func() {
 			time.Sleep(20 * time.Millisecond)
 			reported.Add(1)
-			done <- true
+			done <- rpcTaken
 		}()
 	}
 
-	completed, succeeded := b.GRPCJoin(calls, time.Second, done)
+	completed, succeeded, _ := b.GRPCJoin(calls, time.Second, done)
 	if !completed {
 		t.Error("GRPCJoin reported a batch as incomplete when every call reported")
 	}
@@ -59,15 +59,15 @@ func TestGRPCJoinReportsSuccessWhenEveryCallSucceeds(t *testing.T) {
 
 	const calls = 3
 
-	done := make(chan bool)
+	done := make(chan rpcOutcome)
 
 	for i := 0; i < calls; i++ {
-		go func() { done <- true }()
+		go func() { done <- rpcTaken }()
 	}
 
-	if completed, succeeded := b.GRPCJoin(calls, time.Second, done); !completed || !succeeded {
-		t.Errorf("GRPCJoin() = (%t, %t) for a batch in which every call succeeded, want (true, true)",
-			completed, succeeded)
+	if completed, succeeded, confirmed := b.GRPCJoin(calls, time.Second, done); !completed || !succeeded || !confirmed {
+		t.Errorf("GRPCJoin() = (%t, %t, %t) for a batch in which every call succeeded, want (true, true, true)",
+			completed, succeeded, confirmed)
 	}
 }
 
@@ -76,19 +76,19 @@ func TestGRPCJoinReportsFailureWhenAnyCallFails(t *testing.T) {
 
 	const calls = 3
 
-	done := make(chan bool)
+	done := make(chan rpcOutcome)
 
 	// The failure is reported last, so it cannot be found by returning early.
 	for i := 0; i < calls-1; i++ {
-		go func() { done <- true }()
+		go func() { done <- rpcTaken }()
 	}
 
 	go func() {
 		time.Sleep(10 * time.Millisecond)
-		done <- false
+		done <- rpcRefused
 	}()
 
-	if completed, succeeded := b.GRPCJoin(calls, time.Second, done); !completed || succeeded {
+	if completed, succeeded, _ := b.GRPCJoin(calls, time.Second, done); !completed || succeeded {
 		t.Errorf("GRPCJoin() = (%t, %t) for a batch whose last call failed, want (true, false)",
 			completed, succeeded)
 	}
@@ -97,13 +97,13 @@ func TestGRPCJoinReportsFailureWhenAnyCallFails(t *testing.T) {
 func TestGRPCJoinReturnsWhenACallNeverReports(t *testing.T) {
 	b := &bess{}
 
-	done := make(chan bool)
+	done := make(chan rpcOutcome)
 
-	go func() { done <- true }()
+	go func() { done <- rpcTaken }()
 
 	start := time.Now()
 
-	if completed, succeeded := b.GRPCJoin(2, 50*time.Millisecond, done); completed || succeeded {
+	if completed, succeeded, _ := b.GRPCJoin(2, 50*time.Millisecond, done); completed || succeeded {
 		t.Errorf("GRPCJoin() = (%t, %t) for a batch one of whose calls never reported, want (false, false)",
 			completed, succeeded)
 	}
@@ -113,13 +113,30 @@ func TestGRPCJoinReturnsWhenACallNeverReports(t *testing.T) {
 	}
 }
 
+// A call whose RPC did not complete was neither refused nor answered, so the batch
+// completes and succeeds but is not confirmed: what the datapath did with it is unknown.
+func TestGRPCJoinReportsACallThatWasNotAnsweredAsUnconfirmed(t *testing.T) {
+	b := &bess{}
+
+	done := make(chan rpcOutcome)
+
+	go func() { done <- rpcTaken }()
+	go func() { done <- rpcUncertain }()
+
+	completed, succeeded, confirmed := b.GRPCJoin(2, time.Second, done)
+	if !completed || !succeeded || confirmed {
+		t.Errorf("GRPCJoin() = (%t, %t, %t) for a batch with a call that was not answered, "+
+			"want (true, true, false)", completed, succeeded, confirmed)
+	}
+}
+
 // A rule the worker abandons before reaching the datapath must still report a result.
 // Where it reports nothing, the join can never account for it: the batch consumes its
 // whole deadline and only then reports a failure whose cause is already known.
 func TestAPDRThatCannotBeExpandedStillReportsItsResult(t *testing.T) {
 	b := &bess{}
 
-	done := make(chan bool, 1)
+	done := make(chan rpcOutcome, 1)
 
 	// Both ports as range matches is refused by CreatePortRangeCartesianProduct, so
 	// addPDR returns before it uses the datapath client at all.
@@ -130,9 +147,9 @@ func TestAPDRThatCannotBeExpandedStillReportsItsResult(t *testing.T) {
 	b.addPDR(t.Context(), done, p)
 
 	select {
-	case ok := <-done:
-		if ok {
-			t.Error("a PDR that was never programmed was reported as done")
+	case outcome := <-done:
+		if outcome != rpcRefused {
+			t.Errorf("a PDR that was never programmed was reported as %d, want refused", outcome)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("addPDR reported nothing for a rule it abandoned; the batch cannot complete")
@@ -170,24 +187,24 @@ func TestASecondBatchCannotBeOvertakenByTheFirst(t *testing.T) {
 
 	// The first batch: one worker fails immediately, two more are slow. Before the fix the join
 	// returned on the failure and the slow two landed later — after the second batch.
-	first := make(chan bool, 3)
+	first := make(chan rpcOutcome, 3)
 
-	go func() { record("first"); first <- false }()
+	go func() { record("first"); first <- rpcRefused }()
 
 	for range 2 {
 		go func() {
 			time.Sleep(20 * time.Millisecond)
 			record("first")
-			first <- true
+			first <- rpcTaken
 		}()
 	}
 
 	b.GRPCJoin(3, time.Second, first)
 
 	// The second batch is issued only now, as the element issues its next push.
-	second := make(chan bool, 1)
+	second := make(chan rpcOutcome, 1)
 
-	go func() { record("second"); second <- true }()
+	go func() { record("second"); second <- rpcTaken }()
 
 	b.GRPCJoin(1, time.Second, second)
 
@@ -214,5 +231,20 @@ func TestASecondBatchCannotBeOvertakenByTheFirst(t *testing.T) {
 				"batch's: the element pushed one value and the datapath kept the other, and "+
 				"nothing on either side can see the disagreement. Order: %v", i, arrived)
 		}
+	}
+}
+
+// One worker can report both flags: a command lost to a failed RPC, and a later one
+// refused. The batch is then neither successful nor confirmed.
+func TestGRPCJoinReportsARefusedAndUnansweredCallAsBoth(t *testing.T) {
+	b := &bess{}
+
+	done := make(chan rpcOutcome, 1)
+	done <- rpcRefused | rpcUncertain
+
+	completed, succeeded, confirmed := b.GRPCJoin(1, time.Second, done)
+	if !completed || succeeded || confirmed {
+		t.Errorf("GRPCJoin() = (%t, %t, %t) for a call both refused and unanswered, "+
+			"want (true, false, false)", completed, succeeded, confirmed)
 	}
 }
