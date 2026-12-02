@@ -11,19 +11,22 @@ import (
 	"github.com/wmnsk/go-pfcp/message"
 )
 
-// TestTheLocalDeleteKeepsWhatTheDatapathStillHolds pins the order of the local delete a
-// Session Report Response with "context not found" triggers, on a UPF with no li block: the
-// datapath delete runs first, and the session record and the UE address go only once it is
-// answered. A refused delete keeps both, so the address is not reissued while a PDR still
-// matches it; an accepted one releases both.
-func TestTheLocalDeleteKeepsWhatTheDatapathStillHolds(t *testing.T) {
+// TestTheLocalDeleteHoldsTheAddressOnlyWhileTheRemovalIsUnfinished pins the local delete a
+// Session Report Response with "context not found" triggers, on a UPF with no li block. The
+// session is forgotten whatever the datapath answered, and a refusal is still answered with an
+// error, as on main; the UE address goes back to the pool once the removal has finished, refused
+// or not, and is held while it has not, so it is not reissued while a PDR may still match it.
+func TestTheLocalDeleteHoldsTheAddressOnlyWhileTheRemovalIsUnfinished(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		refuse  bool
-		wantErr bool
+		name       string
+		refuse     bool
+		unfinished bool
+		wantErr    bool
+		wantHeld   bool
 	}{
 		{name: "refused", refuse: true, wantErr: true},
-		{name: "accepted", refuse: false, wantErr: false},
+		{name: "accepted"},
+		{name: "unfinished", unfinished: true, wantHeld: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const seid = 402
@@ -38,6 +41,7 @@ func TestTheLocalDeleteKeepsWhatTheDatapathStillHolds(t *testing.T) {
 
 			dp := newRefusingDP()
 			dp.refuse = tc.refuse
+			dp.unfinishedDelete = tc.unfinished
 
 			svc, err := sharedMetrics()
 			if err != nil {
@@ -68,11 +72,11 @@ func TestTheLocalDeleteKeepsWhatTheDatapathStillHolds(t *testing.T) {
 			// Release reports whether the address was still held, so this asks the pool.
 			held := pool.Release(seid)
 
-			if stored != tc.refuse {
-				t.Errorf("session stored = %v after a %s delete, want %v", stored, tc.name, tc.refuse)
+			if stored {
+				t.Errorf("session still stored after a %s delete", tc.name)
 			}
-			if held != tc.refuse {
-				t.Errorf("UE address held = %v after a %s delete, want %v", held, tc.name, tc.refuse)
+			if held != tc.wantHeld {
+				t.Errorf("UE address held = %v after a %s delete, want %v", held, tc.name, tc.wantHeld)
 			}
 		})
 	}

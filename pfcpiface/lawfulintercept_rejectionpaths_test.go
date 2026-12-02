@@ -480,14 +480,14 @@ func TestARefusedEstablishmentWhoseRollbackDidNotFinishIsRecorded(t *testing.T) 
 	}
 }
 
-// TestARefusedLocalDeleteKeepsItsRecord covers the session-report-response path, which must not
-// delete the record before it knows whether the datapath accepted the removal.
+// TestARefusedLocalDeleteIsReportedBeforeItsRecordGoes covers the session-report-response path,
+// which forgets the session whatever the datapath answered, as association teardown does.
 //
-// The record's entries go with the session, so dropping them first means a refused delete strands
-// rules that no later re-derivation can find — it walks the sessions this element holds, and this
-// one is gone.
-func TestARefusedLocalDeleteKeepsItsRecord(t *testing.T) {
-	pConn, dp, e, _ := rejectionConn(t)
+// The record's entries go with the session, and they are what says whether one of its rules may
+// be duplicating, so the report has to be made from them before the session is forgotten: after
+// it, a refused delete of a duplicating rule leaves copies that nothing in this element names.
+func TestARefusedLocalDeleteIsReportedBeforeItsRecordGoes(t *testing.T) {
+	pConn, dp, e, reported := rejectionConn(t)
 
 	const seid = 401
 
@@ -499,12 +499,9 @@ func TestARefusedLocalDeleteKeepsItsRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The element believes FAR 1 is duplicating.
+	// The element believes FAR 1 is duplicating, which only the record says: the stored
+	// session's FARs do not, as for a warrant activated after the UE attached.
 	e.recordFARs(seid, []far{{farID: 1, fseID: seid, liDuplicate: true}}, true)
-
-	if dup, held := programmedFor(e, seid, 1); !held || !dup {
-		t.Fatalf("fixture did not establish the record: duplicating=%v held=%v", dup, held)
-	}
 
 	dp.mu.Lock()
 	dp.refuse = true
@@ -518,9 +515,14 @@ func TestARefusedLocalDeleteKeepsItsRecord(t *testing.T) {
 		t.Fatal("the refused local delete was reported as succeeding")
 	}
 
-	if _, held := programmedFor(e, seid, 1); !held {
-		t.Error("the record was dropped before the datapath confirmed the removal, so a rule " +
-			"the datapath still holds is now invisible to every re-derivation")
+	if _, stored := pConn.store.GetSession(seid); stored {
+		t.Fatal("the refused local delete kept the session, which the SMF has already said it " +
+			"does not know, so nothing would ever remove it")
+	}
+
+	if !slices.Contains(*reported, x1.NEIssueDuplicationRefused) {
+		t.Errorf("reported %v, want %q: a refused delete of a rule that may be duplicating was "+
+			"forgotten unreported", *reported, x1.NEIssueDuplicationRefused)
 	}
 }
 

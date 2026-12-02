@@ -1289,28 +1289,25 @@ func (pConn *PFCPConn) handleSessionReportResponse(msg message.Message) error {
 
 		logger.PfcpLog.Warnln("context not found, deleting session locally")
 
-		// The datapath first, and the record only once it answered. Dropping the record before
-		// the delete is confirmed leaves the rules in place with nothing describing them: the
-		// entries go with the session, so a refused delete would strand duplication that no
-		// later re-derivation can find, because it walks the sessions this element holds.
-		//
-		// Under the session's stripe from before the delete until this handler returns, as in
-		// the deletion handler.
+		// The datapath first, and the record only once it answered: the session is forgotten
+		// below whatever the answer, and the record of which of its rules may be duplicating
+		// goes with it, so a removal that may have left one is reported while that record can
+		// still say so. Under the session's stripe from before the delete until this handler
+		// returns, as in the deletion handler.
 		unlockSession := upf.ccEnabler.lockSession(seid)
 		defer unlockSession()
 
 		rules := sessItem.rulesToRemove()
 
+		// A refused removal is forgotten too, as at teardown, because what refuses a delete is
+		// a rule that was never programmed: a delete of a rule the datapath does not hold is
+		// answered ENOENT, which counts as success, so a refusal is of a rule that could not be
+		// translated, as in the modification rollback above. It is reported all the same
+		// where a rule may be duplicating, as at teardown, since nothing will name it again.
 		cause, finished, confirmed := upf.sendRemoval(rules)
 		if cause == ie.CauseRequestRejected {
-			return errProcess(
-				ErrOperationFailedWithParam("delete session from datapath", "seid", seid))
-		}
-
-		// The session is forgotten below, so a removal that did not finish, of a rule that may
-		// be duplicating, is reported before its record goes. (The deletion handler refuses
-		// the request instead, so the session stays and the SMF can retry.)
-		if !confirmed {
+			upf.ccEnabler.abandonedDuplication(seid, rules.fars, "a local session deletion")
+		} else if !confirmed {
 			upf.ccEnabler.removalUnconfirmed(seid, rules.fars, "a local session deletion")
 		}
 
@@ -1326,6 +1323,11 @@ func (pConn *PFCPConn) handleSessionReportResponse(msg message.Message) error {
 		}
 
 		pConn.RemoveSession(sessItem)
+
+		if cause == ie.CauseRequestRejected {
+			return errProcess(
+				ErrOperationFailedWithParam("delete session from datapath", "seid", seid))
+		}
 
 		return nil
 	}
