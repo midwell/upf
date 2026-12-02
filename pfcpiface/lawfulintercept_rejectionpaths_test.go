@@ -6,6 +6,7 @@ package pfcpiface
 import (
 	"math/rand"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -38,6 +39,10 @@ type liRefusingDP struct {
 	// and does not finish, as one with an RPC that did not complete does. Every other fake here
 	// is all-or-nothing, which is why none of them can reach that state.
 	unconfirmed bool
+	// unconfirmedWrites makes only the next this-many add or modification batches unconfirmed,
+	// so a handler's write can go unconfirmed and the pass it leads to confirm: the case in
+	// which only the handler can say that the interval before the rewrite produced nothing.
+	unconfirmedWrites int
 	// unfinishedDelete makes every deletion batch report that it did not finish, as one that
 	// ran out of time does: the answer on which the establishment rollback stores the session.
 	unfinishedDelete bool
@@ -117,6 +122,12 @@ func (d *liRefusingDP) SendMsgToUPFWithCompletion(
 
 	if method == upfMsgTypeDel {
 		return cause, !d.unfinishedDelete
+	}
+
+	if d.unconfirmedWrites > 0 {
+		d.unconfirmedWrites--
+
+		return cause, false
 	}
 
 	return cause, !d.unconfirmed
@@ -1123,4 +1134,67 @@ func TestARefusedModificationAsksForThePassThatUndoesItsRollback(t *testing.T) {
 
 	settleEnabler(t, e)
 	assertRewrittenAfterRollback(t, dp, 2)
+}
+
+// TestAnUnfinishedModificationOfATaskedSessionIsReported drives a modification whose batch the
+// datapath accepts and does not finish -- an RPC that did not complete, the commonest way a write
+// goes unconfirmed -- and whose following pass is confirmed.
+//
+// The handler records the FAR as not duplicating and asks for a pass, which rewrites it; that
+// restores the interception and says nothing about the interval before it, in which an accepted
+// warrant produced nothing. The pass is confirmed, so it reports nothing either. Only the handler
+// knows its write was unconfirmed, so if it does not report, nothing does.
+func TestAnUnfinishedModificationOfATaskedSessionIsReported(t *testing.T) {
+	pConn, dp, e, reported := rejectionConn(t)
+
+	const (
+		seid = 406
+		ue   = "10.250.0.18"
+	)
+
+	if err := pConn.store.PutSession(liStoredSession(seid, ue)); err != nil {
+		t.Fatal(err)
+	}
+
+	if !e.tasks.Activate(types.InterceptTask{
+		XID:      testXIDSecondary,
+		Products: []types.ProductType{types.ProductCC},
+		Targets:  []types.TargetIdentifier{ueAddr(ue)},
+	}) {
+		t.Fatal("Activate failed")
+	}
+
+	e.reparse()
+
+	dp.mu.Lock()
+	dp.unconfirmedWrites = 1
+	dp.mu.Unlock()
+
+	if _, err := pConn.handleSessionModificationRequest(
+		message.NewSessionModificationRequest(0, 0, seid, 1, 0,
+			ie.NewUpdateFAR(
+				ie.NewFARID(1),
+				ie.NewApplyAction(ActionForward),
+				ie.NewUpdateForwardingParameters(ie.NewDestinationInterface(ie.DstInterfaceCore)),
+			),
+		)); err != nil {
+		t.Fatalf("the modification was refused: %v", err)
+	}
+
+	settleEnabler(t, e)
+
+	dp.mu.Lock()
+	left := dp.unconfirmedWrites
+	dp.mu.Unlock()
+
+	if left != 0 {
+		t.Fatal("the handler's write was not the unconfirmed one, so this test is not exercising " +
+			"the state it is about")
+	}
+
+	if !slices.Contains(*reported, x1.NEIssueDuplicationRefused) {
+		t.Errorf("reports %v: a duplication write the datapath accepted and did not finish was "+
+			"recorded and rewritten but not reported, so the interval in which the warrant "+
+			"produced nothing has no representation anywhere", *reported)
+	}
 }

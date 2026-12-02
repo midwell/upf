@@ -693,7 +693,9 @@ func (e *ccEnabler) applyTasking(s *PFCPSession, updated *PacketForwardingRules)
 // are recorded as *not* duplicating whatever this element meant to write -- the same rule
 // farsAttempted follows, and for the same reason: a record that agrees with the tasking is
 // one every later pass skips, so an unearned record is what turns an uncertain write into
-// an interception that never runs.
+// an interception that never runs. It is reported too, as farsAttempted reports: a batch the
+// datapath accepted and did not finish is the commonest unconfirmed write, and the pass it
+// leads to restores the interception without saying anything about the interval before it.
 func (e *ccEnabler) sessionProgrammed(s *PFCPSession, pushed []far, confirmed bool) {
 	if e == nil || s == nil {
 		return
@@ -745,6 +747,10 @@ func (e *ccEnabler) sessionProgrammed(s *PFCPSession, pushed []far, confirmed bo
 		}
 	}
 	e.mu.Unlock()
+
+	if !confirmed {
+		e.reportUnconfirmedDuplication(pushed)
+	}
 
 	// This session's rules have changed, so an attribution answer computed from the
 	// previous ones is wrong for it — and for it alone, which is why this is a delete
@@ -979,9 +985,10 @@ func (e *ccEnabler) farsAttempted(seid uint64, fars []far) {
 // only party that knows the write was unconfirmed. If it does not say so, the interval has
 // no representation anywhere.
 //
-// Raised here rather than in the handler so that a path added later inherits it by calling
-// farsAttempted, instead of having to remember to report as well as record: a remedy placed
-// on one path is a remedy whose presence depends on which path runs.
+// Raised here, from farsAttempted and from sessionProgrammed when a write was not confirmed,
+// rather than in the handlers, so that a path added later inherits it by calling either
+// recorder, instead of having to remember to report as well as record: a remedy placed on one
+// path is a remedy whose presence depends on which path runs.
 //
 // Only where duplication is involved. An ordinary rule this element could not confirm is
 // the datapath's business; it becomes the ADMF's only when a warrant depends on it.
