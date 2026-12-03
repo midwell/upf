@@ -41,19 +41,57 @@ struct Pair {
   int fds[2];
 };
 
-// The port's sndbuf argument: a larger send buffer on the end the port writes
-// lets the socket hold more packets while the client is not reading. Without
-// CAP_NET_ADMIN the request is capped at net.core.wmem_max, which is still
-// above the default it starts from.
-TEST(UnixSocketSendBuffer, ALargerSendBufferHoldsMoreDatagrams) {
-  Pair base, raised;
-  ASSERT_EQ(0, SetSocketSendBuffer(raised.writer(), 4 << 20));
+int EffectiveSendBuffer(int fd) {
+  int bytes = 0;
+  socklen_t len = sizeof(bytes);
+  EXPECT_EQ(0, getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bytes, &len))
+      << strerror(errno);
+  return bytes;
+}
 
-  int by_default = QueuedBeforeFull(base.writer());
+// Sets fd's send buffer with plain SO_SNDBUF, which net.core.wmem_max caps.
+void SetPlainSendBuffer(int fd, int bytes) {
+  ASSERT_EQ(0, setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)))
+      << strerror(errno);
+}
+
+// The port's sndbuf argument: a larger send buffer on the end the port writes
+// lets the socket hold more packets while the client is not reading.
+//
+// Neither writer is left at the host's default, which may already be as large
+// as the request: both start at 64 KiB, under the 212992 bytes stock Linux
+// allows without CAP_NET_ADMIN, and the helper raises one. Whether this host
+// lets any socket grow past that is asked of a third socket, independently of
+// the helper; where none can, the test is skipped rather than failed, and a
+// helper that does nothing still fails wherever one can.
+TEST(UnixSocketSendBuffer, ALargerSendBufferHoldsMoreDatagrams) {
+  constexpr int kSmall = 64 << 10;
+  constexpr int kRequest = 4 << 20;
+  Pair base, raised, probe;
+  SetPlainSendBuffer(base.writer(), kSmall);
+  SetPlainSendBuffer(raised.writer(), kSmall);
+  SetPlainSendBuffer(probe.writer(), kSmall);
+  ASSERT_FALSE(HasFatalFailure());
+  int base_bytes = EffectiveSendBuffer(base.writer());
+
+  int request = kRequest;
+  if (setsockopt(probe.writer(), SOL_SOCKET, SO_SNDBUFFORCE, &request,
+                 sizeof(request)) != 0) {
+    SetPlainSendBuffer(probe.writer(), kRequest);
+  }
+  if (EffectiveSendBuffer(probe.writer()) <= base_bytes) {
+    GTEST_SKIP() << "this host lets no socket's send buffer grow past "
+                 << base_bytes << " bytes";
+  }
+
+  ASSERT_EQ(0, SetSocketSendBuffer(raised.writer(), kRequest));
+  EXPECT_GT(EffectiveSendBuffer(raised.writer()), base_bytes);
+
+  int with_base = QueuedBeforeFull(base.writer());
   int with_raised = QueuedBeforeFull(raised.writer());
 
-  EXPECT_GT(by_default, 0);
-  EXPECT_GT(with_raised, by_default);
+  EXPECT_GT(with_base, 0);
+  EXPECT_GT(with_raised, with_base);
 }
 
 // Why the argument is on the writer: the reader's receive buffer does not
