@@ -84,11 +84,17 @@ void UnixSocketAcceptThread::Run() {
         close(fd);
       } else {
         // Before the descriptor is published: the port may write to it at once.
+        //
+        // Both lines below are VLOG(1), shown only when bessd runs with -v=1 or
+        // higher, and neither names the port. In this repository's pipelines
+        // the only port given sndbuf is the Lawful Interception egress, so a
+        // line at a default level would tell anyone reading bessd's log that
+        // the UPF is provisioned for it.
         if (owner_->sndbuf_ > 0) {
           int err = SetSocketSendBuffer(fd, owner_->sndbuf_);
           if (err) {
-            errno = err;
-            PLOG(WARNING) << "setsockopt(SO_SNDBUF, " << owner_->sndbuf_ << ")";
+            VLOG(1) << "setsockopt(SO_SNDBUF, " << owner_->sndbuf_
+                    << "): " << strerror(err);
           }
           // Without CAP_NET_ADMIN the request is capped at net.core.wmem_max,
           // silently, so the size the socket got is logged, as the kernel
@@ -96,8 +102,8 @@ void UnixSocketAcceptThread::Run() {
           int effective = 0;
           socklen_t len = sizeof(effective);
           if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &effective, &len) == 0) {
-            LOG(INFO) << owner_->name() << ": client send buffer " << effective
-                      << " bytes (sndbuf " << owner_->sndbuf_ << ")";
+            VLOG(1) << "client send buffer " << effective << " bytes (sndbuf "
+                    << owner_->sndbuf_ << ")";
           }
         }
         owner_->client_fd_ = fd;

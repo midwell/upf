@@ -322,7 +322,10 @@ li_x3_path = os.getenv('LI_X3_SOCKET_PATH', '/tmp/li_x3')
 # Depth of the Queue in front of the egress socket, in packets. The default, 16384,
 # is the most a BESS Queue takes, so it can be lowered and not raised; a value BESS
 # would refuse is replaced by the default (conf/li_egress.py), since a refused value
-# would leave this UPF without a pipeline, with a `li` block or without one.
+# would leave this UPF without a pipeline, with a `li` block or without one. The
+# replacement is silent: bessd's output is a general log, and a line naming the
+# variable would say the UPF is provisioned for Lawful Interception. So is an
+# LI_X3_SNDBUF the kernel would refuse, which keeps the kernel's default.
 LI_EGRESS_QUEUE_PACKETS = li_egress.egress_queue_packets()
 # LI_X3_SNDBUF, in bytes, sizes the send buffer of the socket's connected end, which
 # bessd writes. That buffer, and nothing on the reader's side, bounds how many copies
